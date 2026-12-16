@@ -291,3 +291,27 @@ fn analyzer_builds_extend_type_nodes() {
     );
     assert_eq!(ast.children.len(), 1);
 }
+
+#[test]
+fn rejects_recur_outside_tail_position_and_reports_arity_with_its_span() {
+    for source in [
+        "(recur 0)",
+        "(loop [x (recur 0)] x)",
+        "(loop [x 0] (do (recur 0) x))",
+        "(loop [x 0] (let [y (recur 0)] y))",
+        "(loop [x 0] (if (recur 0) 1 2))",
+        "(loop [x 0] (+ 1 (do (recur 0))))",
+        "(loop [x 0] (try (recur 0) (finally 1)))",
+        "(fn [x] (recur (recur 0)))",
+    ] {
+        let form = read_all(source).unwrap().remove(0);
+        let error =
+            analyze(form, &mut CompilerState::default(), AnalysisEnv::default()).unwrap_err();
+        assert!(error.message.contains("tail position"), "{source}: {error}");
+    }
+
+    let form = read_all("(fn [x & tail]\n  (recur x))").unwrap().remove(0);
+    let error = analyze(form, &mut CompilerState::default(), AnalysisEnv::default()).unwrap_err();
+    assert_eq!(error.message, "recur expects 2 argument(s), got 1");
+    assert_eq!((error.form.meta.line, error.form.meta.column), (2, 3));
+}

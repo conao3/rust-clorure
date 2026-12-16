@@ -25,11 +25,7 @@ impl AnalyzerError {
 
 impl std::fmt::Display for AnalyzerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{} at {}:{}",
-            self.message, self.form.meta.line, self.form.meta.column
-        )
+        write!(f, "{} at {}", self.message, self.form.meta)
     }
 }
 
@@ -39,6 +35,16 @@ pub fn analyze(
     form: Form,
     state: &mut CompilerState,
     env: AnalysisEnv,
+) -> Result<AstNode, AnalyzerError> {
+    analyze_at(form, state, env, None)
+}
+
+// A recur target is only passed to forms in the tail position of its loop or method.
+fn analyze_at(
+    form: Form,
+    state: &mut CompilerState,
+    env: AnalysisEnv,
+    recur_arity: Option<usize>,
 ) -> Result<AstNode, AnalyzerError> {
     match form.value.clone() {
         FormKind::Nil
@@ -50,7 +56,7 @@ pub fn analyze(
         | FormKind::Map(_) => analyze_constant(form, state, env),
         FormKind::Symbol(symbol) => analyze_symbol(form, symbol, state, env),
         FormKind::Quote(inner) => analyze_quote(form, inner.as_ref().clone(), state, env),
-        FormKind::List(items) => analyze_list(form, items, state, env),
+        FormKind::List(items) => analyze_list(form, items, state, env, recur_arity),
         FormKind::SyntaxQuote(inner) => analyze_quote(form, inner.as_ref().clone(), state, env),
         FormKind::Unquote(_) | FormKind::UnquoteSplicing(_) => Err(AnalyzerError::new(
             "unquote forms are only valid inside syntax-quote",
@@ -80,8 +86,13 @@ fn analyze_symbol(
     state: &mut CompilerState,
     env: AnalysisEnv,
 ) -> Result<AstNode, AnalyzerError> {
-    let resolved = resolve_symbol(state, &env, &symbol);
-    if !env.locals.contains_key(symbol.name())
+    let is_local = !symbol.is_qualified() && env.locals.contains_key(symbol.name());
+    let resolved = if is_local {
+        symbol.clone()
+    } else {
+        resolve_symbol(state, &env, &symbol)
+    };
+    if !is_local
         && !state.vars.contains_key(&resolved)
         && !state.vars.contains_key(&symbol)
         && !symbol.is_qualified()
@@ -110,6 +121,7 @@ fn analyze_list(
     items: Vec<Form>,
     state: &mut CompilerState,
     env: AnalysisEnv,
+    recur_arity: Option<usize>,
 ) -> Result<AstNode, AnalyzerError> {
     if items.is_empty() {
         return analyze_constant(form, state, env);
@@ -120,7 +132,7 @@ fn analyze_list(
         .macroexpand_1(&form, state, &env)
         .map_err(|error| AnalyzerError::new(error.message, Form::new(FormKind::Nil, error.meta)))?
     {
-        return analyze(expanded, state, env.enter_macroexpansion());
+        return analyze_at(expanded, state, env.enter_macroexpansion(), recur_arity);
     }
 
     let head = items[0].clone();
@@ -132,11 +144,11 @@ fn analyze_list(
             "defprotocol" => analyze_defprotocol(form, &items[1..], state, env),
             "extend-type" => analyze_extend_type(form, &items[1..], state, env),
             "fn" => analyze_fn(form, &items[1..], state, env),
-            "let" => analyze_let(form, &items[1..], state, env),
-            "if" => analyze_if(form, &items[1..], state, env),
-            "do" => analyze_do(form, &items[1..], state, env),
+            "let" => analyze_let(form, &items[1..], state, env, recur_arity),
+            "if" => analyze_if(form, &items[1..], state, env, recur_arity),
+            "do" => analyze_do(form, &items[1..], state, env, recur_arity),
             "loop" => analyze_loop(form, &items[1..], state, env),
-            "recur" => analyze_recur(form, &items[1..], state, env),
+            "recur" => analyze_recur(form, &items[1..], state, env, recur_arity),
             "quote" => analyze_quote_special(form, &items[1..], state, env),
             "var" => analyze_var(form, &items[1..], state, env),
             "try" => analyze_try(form, &items[1..], state, env),
@@ -375,7 +387,12 @@ fn analyze_fn(
         if let Some(rest) = &rest {
             fn_env = fn_env.with_local(rest.clone());
         }
-        method_bodies.push(analyze_do_body(&body_forms, state, fn_env)?);
+        method_bodies.push(analyze_do_body(
+            &body_forms,
+            state,
+            fn_env,
+            Some(params.len() + usize::from(rest.is_some())),
+        )?);
         method_params.push(Value::vector(
             params.into_iter().map(Value::symbol).collect(),
         ));
@@ -402,6 +419,7 @@ fn analyze_let(
     args: &[Form],
     state: &mut CompilerState,
     env: AnalysisEnv,
+    recur_arity: Option<usize>,
 ) -> Result<AstNode, AnalyzerError> {
     let [bindings_form, body @ ..] = args else {
         return Err(AnalyzerError::new("let requires bindings and a body", form));
@@ -415,7 +433,7 @@ fn analyze_let(
         children.push(init);
         let_env = let_env.with_local(symbol.clone());
     }
-    children.push(analyze_do_body(body, state, let_env)?);
+    children.push(analyze_do_body(body, state, let_env, recur_arity)?);
 
     Ok(AstNode::new(AstOp::Let, env, form)
         .with_children(children)
@@ -435,6 +453,7 @@ fn analyze_if(
     args: &[Form],
     state: &mut CompilerState,
     env: AnalysisEnv,
+    recur_arity: Option<usize>,
 ) -> Result<AstNode, AnalyzerError> {
     if !(2..=3).contains(&args.len()) {
         return Err(AnalyzerError::new(
@@ -443,9 +462,9 @@ fn analyze_if(
         ));
     }
     let cond = analyze(args[0].clone(), state, env.clone())?;
-    let then_branch = analyze(args[1].clone(), state, env.clone())?;
+    let then_branch = analyze_at(args[1].clone(), state, env.clone(), recur_arity)?;
     let else_branch = if args.len() == 3 {
-        analyze(args[2].clone(), state, env.clone())?
+        analyze_at(args[2].clone(), state, env.clone(), recur_arity)?
     } else {
         analyze(
             Form::new(FormKind::Nil, args[1].meta.clone()),
@@ -462,8 +481,9 @@ fn analyze_do(
     args: &[Form],
     state: &mut CompilerState,
     env: AnalysisEnv,
+    recur_arity: Option<usize>,
 ) -> Result<AstNode, AnalyzerError> {
-    let body = analyze_do_body(args, state, env.clone())?;
+    let body = analyze_do_body(args, state, env.clone(), recur_arity)?;
     Ok(AstNode::new(AstOp::Do, env, form).with_children(body.children))
 }
 
@@ -471,15 +491,22 @@ fn analyze_do_body(
     forms: &[Form],
     state: &mut CompilerState,
     env: AnalysisEnv,
+    recur_arity: Option<usize>,
 ) -> Result<AstNode, AnalyzerError> {
     let mut children = Vec::new();
     for (idx, form) in forms.iter().enumerate() {
-        let context = if idx + 1 == forms.len() {
-            AnalysisContext::Return
+        let is_last = idx + 1 == forms.len();
+        let context = if is_last {
+            env.context.clone()
         } else {
             AnalysisContext::Statement
         };
-        children.push(analyze(form.clone(), state, env.with_context(context))?);
+        children.push(analyze_at(
+            form.clone(),
+            state,
+            env.with_context(context),
+            if is_last { recur_arity } else { None },
+        )?);
     }
     Ok(AstNode::new(
         AstOp::Do,
@@ -505,14 +532,30 @@ fn analyze_loop(
         ));
     };
     let bindings = expect_binding_vector(bindings_form.clone())?;
-    let mut loop_env = env.enter_loop();
+    let mut loop_env = env.clone();
     let mut children = Vec::new();
     for (symbol, init_form) in &bindings {
         children.push(analyze(init_form.clone(), state, loop_env.clone())?);
         loop_env = loop_env.with_local(symbol.clone());
     }
-    children.push(analyze_do_body(body, state, loop_env)?);
-    Ok(AstNode::new(AstOp::Loop, env, form).with_children(children))
+    let arity = bindings.len();
+    children.push(analyze_do_body(
+        body,
+        state,
+        loop_env.enter_loop().with_context(AnalysisContext::Return),
+        Some(arity),
+    )?);
+    Ok(AstNode::new(AstOp::Loop, env, form)
+        .with_children(children)
+        .with_attr(
+            "bindings",
+            Value::vector(
+                bindings
+                    .into_iter()
+                    .map(|(symbol, _)| Value::symbol(symbol))
+                    .collect(),
+            ),
+        ))
 }
 
 fn analyze_recur(
@@ -520,10 +563,17 @@ fn analyze_recur(
     args: &[Form],
     state: &mut CompilerState,
     env: AnalysisEnv,
+    recur_arity: Option<usize>,
 ) -> Result<AstNode, AnalyzerError> {
-    if env.loop_depth == 0 {
+    let Some(arity) = recur_arity else {
         return Err(AnalyzerError::new(
-            "recur is only valid in loop or fn tail position",
+            "recur is only valid in loop or fn tail position without crossing try",
+            form,
+        ));
+    };
+    if args.len() != arity {
+        return Err(AnalyzerError::new(
+            format!("recur expects {arity} argument(s), got {}", args.len()),
             form,
         ));
     }
@@ -612,7 +662,7 @@ fn analyze_try(
         }
     }
 
-    let body = analyze_do_body(&body_forms, state, env.clone())?;
+    let body = analyze_do_body(&body_forms, state, env.clone(), None)?;
     let mut children = vec![body];
     let mut catch_binding = None;
 
@@ -626,9 +676,9 @@ fn analyze_try(
                 catch_form.clone(),
             ));
         };
-        let binding = expect_symbol(binding_form.clone())?;
+        let binding = expect_local_symbol(binding_form.clone())?;
         let catch_env = env.with_local(binding.clone());
-        let handler = analyze_do_body(handler_body, state, catch_env)?;
+        let handler = analyze_do_body(handler_body, state, catch_env, None)?;
         catch_binding = Some(binding);
         children.push(handler);
     }
@@ -649,7 +699,7 @@ fn analyze_try(
                 finally_form.clone(),
             ));
         }
-        let finally_node = analyze_do_body(finally_body, state, env.clone())?;
+        let finally_node = analyze_do_body(finally_body, state, env.clone(), None)?;
         children.push(finally_node);
     }
 
@@ -691,6 +741,17 @@ fn expect_symbol(form: Form) -> Result<Symbol, AnalyzerError> {
         FormKind::Symbol(symbol) => Ok(symbol),
         _ => Err(AnalyzerError::new("expected symbol", form)),
     }
+}
+
+fn expect_local_symbol(form: Form) -> Result<Symbol, AnalyzerError> {
+    let symbol = expect_symbol(form.clone())?;
+    if symbol.is_qualified() {
+        return Err(AnalyzerError::new(
+            "binding requires an unqualified symbol",
+            form,
+        ));
+    }
+    Ok(symbol)
 }
 
 fn parse_fn_methods(
@@ -767,6 +828,12 @@ fn parse_fn_method_form(form: Form) -> Result<ParsedFnMethod, AnalyzerError> {
 }
 
 fn validate_fn_methods(methods: &[ParsedFnMethod], form: &Form) -> Result<(), AnalyzerError> {
+    if methods.is_empty() {
+        return Err(AnalyzerError::new(
+            "fn requires at least one arity",
+            form.clone(),
+        ));
+    }
     let mut fixed_arities = std::collections::BTreeSet::new();
     let mut variadic_seen = false;
 
@@ -1095,10 +1162,11 @@ fn expect_fn_params(form: Form) -> Result<(Vec<Symbol>, Option<Symbol>), Analyze
     };
 
     let mut params = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let mut rest = None;
     let mut iter = items.into_iter();
     while let Some(item) = iter.next() {
-        let symbol = expect_symbol(item)?;
+        let symbol = expect_local_symbol(item.clone())?;
         if symbol.name() == "&" {
             let Some(rest_symbol_form) = iter.next() else {
                 return Err(AnalyzerError::new(
@@ -1106,7 +1174,13 @@ fn expect_fn_params(form: Form) -> Result<(Vec<Symbol>, Option<Symbol>), Analyze
                     Form::new(FormKind::Nil, meta),
                 ));
             };
-            let rest_symbol = expect_symbol(rest_symbol_form)?;
+            let rest_symbol = expect_local_symbol(rest_symbol_form.clone())?;
+            if rest_symbol.name() == "&" || seen.contains(rest_symbol.name()) {
+                return Err(AnalyzerError::new(
+                    "invalid or duplicate rest parameter",
+                    rest_symbol_form,
+                ));
+            }
             if iter.next().is_some() {
                 return Err(AnalyzerError::new(
                     "variadic params can only include one rest symbol",
@@ -1115,6 +1189,9 @@ fn expect_fn_params(form: Form) -> Result<(Vec<Symbol>, Option<Symbol>), Analyze
             }
             rest = Some(rest_symbol);
             break;
+        }
+        if !seen.insert(symbol.name().to_string()) {
+            return Err(AnalyzerError::new("duplicate fn parameter", item));
         }
         params.push(symbol);
     }
@@ -1135,7 +1212,7 @@ fn expect_binding_vector(form: Form) -> Result<Vec<(Symbol, Form)>, AnalyzerErro
             }
             let mut bindings = Vec::new();
             for [name, value] in chunks {
-                bindings.push((expect_symbol(name.clone())?, value.clone()));
+                bindings.push((expect_local_symbol(name.clone())?, value.clone()));
             }
             Ok(bindings)
         }

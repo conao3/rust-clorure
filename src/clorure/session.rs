@@ -10,6 +10,7 @@ use crate::clorure::bootstrap;
 use crate::clorure::compiler::{BackendTarget, CompiledArtifact, compile};
 use crate::clorure::env::{AnalysisEnv, CompilerState, CompilerWarning};
 use crate::clorure::forms::{Form, Symbol};
+use crate::clorure::reader::{ReaderOptions, read_all_with_options};
 use crate::clorure::runtime::builtin::BuiltinRegistry;
 use crate::clorure::runtime::value::{FnValue, Value};
 
@@ -59,7 +60,7 @@ impl Evaluator for VmEvaluator {
     fn eval(&self, globals: &SharedGlobals, program: &BytecodeProgram) -> Result<Value, String> {
         Vm::with_shared_globals(Arc::clone(globals))
             .run(program)
-            .map_err(|error| error.message)
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -146,7 +147,7 @@ impl Session {
         source: &str,
         env: AnalysisEnv,
     ) -> Result<AnalysisOutcome, AnalyzerError> {
-        let forms = crate::clorure::reader::read_all(source).map_err(|error| {
+        let forms = read_all_with_options(source, reader_options(&env)).map_err(|error| {
             AnalyzerError::new(
                 error.message,
                 Form::new(crate::clorure::forms::FormKind::Nil, error.meta),
@@ -162,7 +163,8 @@ impl Session {
     }
 
     pub fn eval_str(&mut self, source: &str, env: AnalysisEnv) -> Result<EvalOutcome, String> {
-        let forms = crate::clorure::reader::read_all(source).map_err(|error| error.message)?;
+        let forms = read_all_with_options(source, reader_options(&env))
+            .map_err(|error| error.to_string())?;
         let mut produced_vars = Vec::new();
         let mut return_value = None;
         let base_warning_len = self.compiler_state.warnings.len();
@@ -215,10 +217,11 @@ impl Session {
         })
     }
 
-    pub fn load_file(&mut self, path: &Path, env: AnalysisEnv) -> Result<EvalOutcome, String> {
+    pub fn load_file(&mut self, path: &Path, mut env: AnalysisEnv) -> Result<EvalOutcome, String> {
         let source = self.loader.load_file(path)?;
         self.source_cache
             .insert(path.display().to_string(), source.clone());
+        env.file.get_or_insert_with(|| path.display().to_string());
         self.eval_str(&source, env)
     }
 
@@ -237,7 +240,7 @@ impl Session {
     }
 
     fn preload_required_namespaces(&mut self, source: &str, ns: &Symbol) -> Result<(), String> {
-        let forms = crate::clorure::reader::read_all(source).map_err(|error| error.message)?;
+        let forms = crate::clorure::reader::read_all(source).map_err(|error| error.to_string())?;
         let Some(first) = forms.first() else {
             return Ok(());
         };
@@ -346,6 +349,14 @@ impl Session {
         }
 
         Ok(())
+    }
+}
+
+fn reader_options(env: &AnalysisEnv) -> ReaderOptions {
+    ReaderOptions {
+        file: env.file.clone(),
+        current_ns: env.ns.to_string(),
+        ..ReaderOptions::default()
     }
 }
 

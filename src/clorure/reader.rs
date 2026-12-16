@@ -23,11 +23,7 @@ impl ReaderError {
 
 impl std::fmt::Display for ReaderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{} at {}:{}",
-            self.message, self.meta.line, self.meta.column
-        )
+        write!(f, "{} at {}", self.message, self.meta)
     }
 }
 
@@ -78,6 +74,7 @@ pub struct Reader {
     index: usize,
     cursor: Cursor,
     last_consumed: Option<Cursor>,
+    suppress_tagged_literals: bool,
     options: ReaderOptions,
 }
 
@@ -96,12 +93,13 @@ impl Reader {
                 column: 1,
             },
             last_consumed: None,
+            suppress_tagged_literals: false,
             options,
         }
     }
 
     pub fn read_form(&mut self) -> ReaderResult<Option<Form>> {
-        self.skip_ignored();
+        self.skip_ignored()?;
         if self.eof() {
             return Ok(None);
         }
@@ -115,7 +113,7 @@ impl Reader {
     }
 
     fn read_item(&mut self, in_collection: bool) -> ReaderResult<ParsedItem> {
-        self.skip_ignored();
+        self.skip_ignored()?;
         if self.eof() {
             return Err(self.error_here("unexpected end of input"));
         }
@@ -162,6 +160,7 @@ impl Reader {
             '[' => self.read_vector(),
             '{' => self.read_map(),
             '"' => self.read_string(),
+            ')' | ']' | '}' => Err(self.error_here(format!("unexpected delimiter '{ch}'"))),
             '#' => self.read_dispatch(in_collection),
             _ => self.read_atom(),
         }
@@ -207,26 +206,13 @@ impl Reader {
     fn read_map(&mut self) -> ReaderResult<ParsedItem> {
         let start = self.cursor;
         self.expect_char('{')?;
-        let mut entries = Vec::new();
-
-        loop {
-            self.skip_ignored();
-            if self.peek() == Some('}') {
-                self.bump();
-                break;
-            }
-            if self.eof() {
-                return Err(self.error_from(start, "unterminated map"));
-            }
-
-            let key_item = self.read_item(false)?;
-            let key = self.expect_form(key_item)?;
-            self.skip_ignored();
-            if self.peek() == Some('}') {
-                return Err(self.error_here("map literal requires an even number of forms"));
-            }
-            let value_item = self.read_item(false)?;
-            let value = self.expect_form(value_item)?;
+        let items = self.read_collection_items('}')?;
+        if !items.len().is_multiple_of(2) {
+            return Err(self.error_from(start, "map literal requires an even number of forms"));
+        }
+        let mut items = items.into_iter();
+        let mut entries = Vec::with_capacity(items.len() / 2);
+        while let (Some(key), Some(value)) = (items.next(), items.next()) {
             entries.push((key, value));
         }
 
@@ -238,7 +224,7 @@ impl Reader {
     fn read_collection_items(&mut self, end: char) -> ReaderResult<Vec<Form>> {
         let mut items = Vec::new();
         loop {
-            self.skip_ignored();
+            self.skip_ignored()?;
             match self.peek() {
                 Some(ch) if ch == end => {
                     self.bump();
@@ -263,7 +249,9 @@ impl Reader {
         self.expect_char('"')?;
         let mut value = String::new();
 
-        while let Some(ch) = self.bump() {
+        while let Some(ch) = self.peek() {
+            let ch_start = self.cursor;
+            self.bump();
             match ch {
                 '"' => {
                     return Ok(ParsedItem::Form(
@@ -273,14 +261,22 @@ impl Reader {
                 '\\' => {
                     let escaped = self
                         .bump()
-                        .ok_or_else(|| self.error_here("unterminated escape sequence"))?;
+                        .ok_or_else(|| self.error_from(ch_start, "unterminated escape sequence"))?;
                     let resolved = match escaped {
                         'n' => '\n',
                         'r' => '\r',
                         't' => '\t',
+                        'b' => '\u{0008}',
+                        'f' => '\u{000C}',
                         '\\' => '\\',
                         '"' => '"',
-                        other => other,
+                        'u' => self.read_unicode_escape(ch_start)?,
+                        other => {
+                            return Err(self.error_from(
+                                ch_start,
+                                format!("unsupported string escape '\\{other}'"),
+                            ));
+                        }
                     };
                     value.push(resolved);
                 }
@@ -289,6 +285,37 @@ impl Reader {
         }
 
         Err(self.error_from(start, "unterminated string"))
+    }
+
+    fn read_unicode_escape(&mut self, start: Cursor) -> ReaderResult<char> {
+        let first = self.read_hex_code_unit(start)?;
+        let code = if (0xd800..=0xdbff).contains(&first) {
+            if self.peek() != Some('\\') || self.chars.get(self.index + 1) != Some(&'u') {
+                return Err(self.error_from(start, "expected a low surrogate after Unicode escape"));
+            }
+            self.bump();
+            self.bump();
+            let second = self.read_hex_code_unit(start)?;
+            if !(0xdc00..=0xdfff).contains(&second) {
+                return Err(self.error_from(start, "expected a low surrogate after Unicode escape"));
+            }
+            0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00)
+        } else {
+            first
+        };
+        char::from_u32(code).ok_or_else(|| self.error_from(start, "invalid Unicode escape"))
+    }
+
+    fn read_hex_code_unit(&mut self, start: Cursor) -> ReaderResult<u32> {
+        let mut value = 0;
+        for _ in 0..4 {
+            let digit = self.peek().and_then(|ch| ch.to_digit(16)).ok_or_else(|| {
+                self.error_from(start, "Unicode escape requires four hexadecimal digits")
+            })?;
+            self.bump();
+            value = (value << 4) | digit;
+        }
+        Ok(value)
     }
 
     fn read_dispatch(&mut self, in_collection: bool) -> ReaderResult<ParsedItem> {
@@ -304,7 +331,7 @@ impl Reader {
                 } else {
                     false
                 };
-                let selected = self.read_reader_conditional(start, splicing)?;
+                let selected = self.read_reader_conditional(start)?;
                 if splicing {
                     if !in_collection {
                         return Err(self.error_from(
@@ -331,7 +358,9 @@ impl Reader {
                 let item = self.read_item(false)?;
                 let value = self.expect_form(item)?;
                 let meta = self.meta_from(start);
-                if let Some(handler) = self.options.tagged_literals.get(&tag.to_string()) {
+                if !self.suppress_tagged_literals
+                    && let Some(handler) = self.options.tagged_literals.get(&tag.to_string())
+                {
                     let mut transformed = handler(value, meta.clone())?;
                     transformed.meta = meta;
                     Ok(ParsedItem::Form(transformed))
@@ -349,13 +378,13 @@ impl Reader {
         }
     }
 
-    fn read_reader_conditional(&mut self, start: Cursor, _splicing: bool) -> ReaderResult<Form> {
-        self.skip_ignored();
+    fn read_reader_conditional(&mut self, start: Cursor) -> ReaderResult<Form> {
+        self.skip_ignored()?;
         self.expect_char('(')?;
         let mut branches = Vec::new();
 
         loop {
-            self.skip_ignored();
+            self.skip_ignored()?;
             if self.peek() == Some(')') {
                 self.bump();
                 break;
@@ -372,16 +401,19 @@ impl Reader {
             branches.push((feature, form));
         }
 
-        let selected = branches
-            .iter()
-            .find(|(keyword, _)| keyword.name() == "clorure")
-            .or_else(|| branches.iter().find(|(keyword, _)| keyword.name() == "clj"))
-            .map(|(_, form)| form.clone())
-            .ok_or_else(|| {
-                self.error_from(start, "reader conditional requires :clorure or :clj branch")
-            })?;
+        for feature in ["clorure", "clj"] {
+            if let Some((_, form)) = branches
+                .iter()
+                .find(|(keyword, _)| keyword.namespace().is_none() && keyword.name() == feature)
+            {
+                return Ok(form.clone());
+            }
+        }
 
-        Ok(selected)
+        if self.suppress_tagged_literals {
+            return Ok(self.wrap_form(FormKind::List(Vec::new()), start));
+        }
+        Err(self.error_from(start, "reader conditional requires :clorure or :clj branch"))
     }
 
     fn read_tag_symbol(&mut self) -> ReaderResult<Symbol> {
@@ -543,10 +575,11 @@ impl Reader {
     }
 
     fn expect_char(&mut self, expected: char) -> ReaderResult<()> {
-        match self.bump() {
-            Some(ch) if ch == expected => Ok(()),
-            _ => Err(self.error_here(format!("expected '{expected}'"))),
+        if self.peek() != Some(expected) {
+            return Err(self.error_here(format!("expected '{expected}'")));
         }
+        self.bump();
+        Ok(())
     }
 
     fn read_token(&mut self) -> String {
@@ -561,7 +594,7 @@ impl Reader {
         token
     }
 
-    fn skip_ignored(&mut self) {
+    fn skip_ignored(&mut self) -> ReaderResult<()> {
         loop {
             while let Some(ch) = self.peek() {
                 if ch.is_whitespace() || ch == ',' {
@@ -580,7 +613,25 @@ impl Reader {
                 continue;
             }
 
-            break;
+            if self.peek() == Some('#') && self.chars.get(self.index + 1) == Some(&'_') {
+                let start = self.cursor;
+                self.bump();
+                self.bump();
+                // Discarded syntax is still checked, but host literal handlers must not run.
+                let was_suppressed = std::mem::replace(&mut self.suppress_tagged_literals, true);
+                let discarded = (|| {
+                    self.skip_ignored()?;
+                    if self.eof() {
+                        return Err(self.error_from(start, "discard requires a following form"));
+                    }
+                    self.read_item(false)
+                })();
+                self.suppress_tagged_literals = was_suppressed;
+                discarded?;
+                continue;
+            }
+
+            return Ok(());
         }
     }
 
@@ -664,6 +715,6 @@ fn is_delimiter(ch: char) -> bool {
 }
 
 fn is_integer_literal(token: &str) -> bool {
-    let digits = token.strip_prefix('-').unwrap_or(token);
+    let digits = token.strip_prefix(['-', '+']).unwrap_or(token);
     !digits.is_empty() && digits.chars().all(|ch| ch.is_ascii_digit())
 }

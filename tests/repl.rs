@@ -687,3 +687,115 @@ fn aot_backend_emits_registration_scaffold() {
     assert!(source.contains("ConstTable"));
     assert!(source.contains("demo.core"));
 }
+
+fn eval_value(session: &mut Session, source: &str) -> Value {
+    repl::eval_str(session, source, AnalysisEnv::default())
+        .unwrap()
+        .return_value
+        .unwrap()
+}
+
+#[test]
+fn repl_loop_recur_evaluates_initializers_once_and_rebinds_in_parallel() {
+    let mut session = Session::default();
+    let result = eval_value(
+        &mut session,
+        "(def counter 0)
+         (let [offset 4]
+           (loop [n (def counter (inc counter)) a offset b (inc a)]
+             (if (zero? n)
+               (vector counter a b)
+               (let [a 6] (recur (dec n) b a)))))",
+    );
+    assert_eq!(
+        result,
+        Value::vector(vec![Value::Int(1), Value::Int(5), Value::Int(6)])
+    );
+}
+
+#[test]
+fn repl_nested_loop_and_variadic_method_recur_target_their_own_frames() {
+    let mut session = Session::default();
+    let result = eval_value(
+        &mut session,
+        "(vector
+           (loop [outer 3 sum 0]
+             (if (zero? outer) sum
+               (let [inner (loop [x 2] (if (zero? x) outer (recur (dec x))))]
+                 (recur (dec outer) (+ sum inner)))))
+           ((fn ([n] (if (zero? n) 7 (recur (dec n))))
+                ([n x & more]
+                  (if (zero? n) (first more) (recur (dec n) x (rest more)))))
+            10000)
+           ((fn ([n] n)
+                ([n x & more]
+                  (if (zero? n) (first more) (recur (dec n) x (rest more)))))
+            1 4 5 6))",
+    );
+    assert_eq!(
+        result,
+        Value::vector(vec![Value::Int(6), Value::Int(7), Value::Int(6)])
+    );
+}
+
+#[test]
+fn repl_closures_and_catch_bindings_keep_lexical_locals_separate() {
+    let mut session = Session::default();
+    let result = eval_value(
+        &mut session,
+        "(def x 8)
+         (let [x 1
+               before (fn [] x)
+               shadow (fn [x] (let [x (inc x)] x))]
+           (vector (let [x 2] x) x (before) (shadow 4) user/x
+                   (try (throw 3) (catch x x) (finally (def seen x)))
+                   seen x))",
+    );
+    assert_eq!(
+        result,
+        Value::vector(
+            [2, 1, 1, 5, 8, 3, 1, 1]
+                .into_iter()
+                .map(Value::Int)
+                .collect()
+        )
+    );
+}
+
+#[test]
+fn repl_unwinds_partial_calls_and_runs_finally_on_rethrow() {
+    let mut session = Session::default();
+    let result = eval_value(
+        &mut session,
+        "(def cleaned 0)
+         (vector 1
+           (try
+             (try
+               (vector 2 (try (throw 3)))
+               (catch err (vector 4 (throw err)))
+               (finally (def cleaned (inc cleaned))))
+             (catch outer outer))
+           cleaned)",
+    );
+    assert_eq!(
+        result,
+        Value::vector(vec![Value::Int(1), Value::Int(3), Value::Int(1)])
+    );
+}
+
+#[test]
+fn repl_errors_include_source_locations_without_panicking_on_integer_overflow() {
+    let mut session = Session::default();
+    let env = AnalysisEnv {
+        file: Some("example.clj".into()),
+        ..AnalysisEnv::default()
+    };
+    let overflow =
+        repl::eval_str(&mut session, "(inc 9223372036854775807)", env.clone()).unwrap_err();
+    assert!(overflow.contains("integer overflow in +"), "{overflow}");
+    assert!(overflow.contains("example.clj:1:1"), "{overflow}");
+    let bad_escape = repl::eval_str(&mut session, "\n\"x\\q\"", env.clone()).unwrap_err();
+    assert!(bad_escape.contains("example.clj:2:3"), "{bad_escape}");
+    let bad_recur = repl::eval_str(&mut session, "(loop [x 1]\n  (recur))", env).unwrap_err();
+    assert!(bad_recur.contains("example.clj:2:3"), "{bad_recur}");
+}

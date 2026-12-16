@@ -592,7 +592,10 @@ fn expand_cond(clauses: &[Form]) -> Form {
 fn core_builtin(name: &str) -> BuiltinFn {
     match name {
         "+" => Arc::new(|args, _| match args {
-            [Value::Int(a), Value::Int(b)] => Ok(Value::Int(a + b)),
+            [Value::Int(a), Value::Int(b)] => a
+                .checked_add(*b)
+                .map(Value::Int)
+                .ok_or_else(|| BuiltinError::new("integer overflow in +")),
             _ => Err(BuiltinError::new("+ expects two integers")),
         }),
         "vector" => Arc::new(|args, _| Ok(Value::vector(args.to_vec()))),

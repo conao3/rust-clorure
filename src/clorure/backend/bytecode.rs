@@ -35,6 +35,10 @@ pub enum Instruction {
         captured: Vec<String>,
     },
     InvokeRecur(Vec<String>),
+    RecurTo {
+        bindings: Vec<String>,
+        target: usize,
+    },
     PushHandler(usize),
     PopHandler,
     Throw,
@@ -51,15 +55,16 @@ pub struct BytecodeProgram {
 }
 
 pub fn emit(node: &AstNode) -> BytecodeProgram {
-    let mut compiler = BytecodeCompiler::default();
-    compiler.compile_node(node);
-    compiler.push(Instruction::Return, node.form.meta.clone());
-    BytecodeProgram {
-        instructions: compiler.instructions,
-        source_map: compiler.source_map,
-        produced_vars: compiler.produced_vars,
-        produced_macros: compiler.produced_macros,
+    BytecodeCompiler {
+        local_slots: node
+            .env
+            .locals
+            .keys()
+            .map(|name| (name.clone(), name.clone()))
+            .collect(),
+        ..BytecodeCompiler::default()
     }
+    .emit(node)
 }
 
 #[derive(Default)]
@@ -68,9 +73,56 @@ struct BytecodeCompiler {
     source_map: Vec<ReaderMeta>,
     produced_vars: Vec<Symbol>,
     produced_macros: Vec<Symbol>,
+    local_slots: HashMap<String, String>,
+    next_slot: usize,
+    recur_target: Option<(Vec<String>, usize)>,
 }
 
 impl BytecodeCompiler {
+    fn emit(mut self, node: &AstNode) -> BytecodeProgram {
+        self.compile_node(node);
+        self.push(Instruction::Return, node.form.meta.clone());
+        BytecodeProgram {
+            instructions: self.instructions,
+            source_map: self.source_map,
+            produced_vars: self.produced_vars,
+            produced_macros: self.produced_macros,
+        }
+    }
+
+    fn bind_local(&mut self, name: String) -> String {
+        let slot = format!("\0local_{}", self.next_slot);
+        self.next_slot += 1;
+        self.local_slots.insert(name, slot.clone());
+        slot
+    }
+
+    fn compile_catch(
+        &mut self,
+        binding: &Symbol,
+        body: &AstNode,
+        meta: &ReaderMeta,
+        protect: bool,
+    ) -> Option<usize> {
+        let name = binding.name().to_string();
+        let old_slot = self.local_slots.get(&name).cloned();
+        let slot = self.bind_local(name.clone());
+        self.push(Instruction::SetLocal(slot), meta.clone());
+        self.push(Instruction::Pop, meta.clone());
+        let handler_idx = protect.then(|| {
+            let idx = self.instructions.len();
+            self.push(Instruction::PushHandler(usize::MAX), meta.clone());
+            idx
+        });
+        self.compile_node(body);
+        if let Some(old_slot) = old_slot {
+            self.local_slots.insert(name, old_slot);
+        } else {
+            self.local_slots.remove(&name);
+        }
+        handler_idx
+    }
+
     fn push(&mut self, instruction: Instruction, meta: ReaderMeta) {
         self.instructions.push(instruction);
         self.source_map.push(meta);
@@ -93,9 +145,11 @@ impl BytecodeCompiler {
             }
             AstOp::SymbolRef => {
                 if let Some(Value::Symbol(symbol)) = node.attrs.get("symbol") {
-                    if node.env.locals.contains_key(symbol.symbol.name()) {
+                    if !symbol.symbol.is_qualified()
+                        && let Some(slot) = self.local_slots.get(symbol.symbol.name())
+                    {
                         self.push(
-                            Instruction::LookupLocal(symbol.symbol.name().to_string()),
+                            Instruction::LookupLocal(slot.clone()),
                             node.form.meta.clone(),
                         );
                     } else {
@@ -128,8 +182,9 @@ impl BytecodeCompiler {
                 }
             }
             AstOp::Fn => {
-                let captures = node.env.locals.keys().cloned().collect::<Vec<_>>();
-                let methods = closure_methods(node);
+                let mut captures = self.local_slots.values().cloned().collect::<Vec<_>>();
+                captures.sort_unstable();
+                let methods = closure_methods(node, self);
                 if methods.len() <= 1 {
                     let method = methods.into_iter().next().unwrap_or_else(|| ClosureMethod {
                         params: Vec::new(),
@@ -172,7 +227,8 @@ impl BytecodeCompiler {
                         .collect::<Vec<_>>(),
                     _ => Vec::new(),
                 };
-                let loop_start = self.instructions.len();
+                let saved_slots = self.local_slots.clone();
+                let mut slots = Vec::new();
                 let init_count = binding_names
                     .len()
                     .min(node.children.len().saturating_sub(1));
@@ -181,24 +237,22 @@ impl BytecodeCompiler {
                     .zip(node.children.iter().take(init_count))
                 {
                     self.compile_node(child);
-                    self.push(
-                        Instruction::SetLocal(binding.clone()),
-                        child.form.meta.clone(),
-                    );
+                    let slot = self.bind_local(binding.clone());
+                    self.push(Instruction::SetLocal(slot.clone()), child.form.meta.clone());
+                    self.push(Instruction::Pop, child.form.meta.clone());
+                    slots.push(slot);
+                }
+                let saved_target = self.recur_target.clone();
+                if matches!(node.op, AstOp::Loop) {
+                    self.recur_target = Some((slots, self.instructions.len()));
                 }
                 if let Some(body) = node.children.get(init_count) {
                     self.compile_node(body);
                 } else {
                     self.push(Instruction::Const(Value::Nil), node.form.meta.clone());
                 }
-                if matches!(node.op, AstOp::Loop) {
-                    let recur_targets = find_recur_targets(&self.instructions[loop_start..]);
-                    for idx in recur_targets {
-                        if let Instruction::InvokeRecur(_) = &self.instructions[loop_start + idx] {
-                            self.patch(loop_start + idx, Instruction::Jump(loop_start));
-                        }
-                    }
-                }
+                self.recur_target = saved_target;
+                self.local_slots = saved_slots;
             }
             AstOp::If => {
                 self.compile_node(&node.children[0]);
@@ -225,14 +279,18 @@ impl BytecodeCompiler {
                 }
             }
             AstOp::Recur => {
-                let binding_names = node.env.locals.keys().cloned().collect::<Vec<_>>();
                 for child in &node.children {
                     self.compile_node(child);
                 }
-                self.push(
-                    Instruction::InvokeRecur(binding_names),
-                    node.form.meta.clone(),
-                );
+                if let Some((bindings, target)) = &self.recur_target {
+                    self.push(
+                        Instruction::RecurTo {
+                            bindings: bindings.clone(),
+                            target: *target,
+                        },
+                        node.form.meta.clone(),
+                    );
+                }
             }
             AstOp::Var => {
                 if let Some(Value::Symbol(symbol)) = node.attrs.get("symbol") {
@@ -257,30 +315,15 @@ impl BytecodeCompiler {
                     let jump_idx = self.instructions.len();
                     self.push(Instruction::Jump(usize::MAX), node.form.meta.clone());
                     let catch_start = self.instructions.len();
-                    self.push(
-                        Instruction::SetLocal(binding.symbol.name().to_string()),
-                        node.form.meta.clone(),
-                    );
-                    self.push(Instruction::Pop, node.form.meta.clone());
-                    self.compile_node(&node.children[1]);
+                    self.compile_catch(&binding.symbol, &node.children[1], &node.form.meta, false);
                     let end_idx = self.instructions.len();
                     self.patch(handler_idx, Instruction::PushHandler(catch_start));
                     self.patch(jump_idx, Instruction::Jump(end_idx));
                 } else if !has_finally {
-                    let handler_idx = self.instructions.len();
-                    self.push(Instruction::PushHandler(usize::MAX), node.form.meta.clone());
-                    for (idx, child) in node.children.iter().enumerate() {
-                        self.compile_node(child);
-                        if idx + 1 != node.children.len() {
-                            self.push(Instruction::Pop, child.form.meta.clone());
-                        }
-                    }
-                    self.push(Instruction::PopHandler, node.form.meta.clone());
-                    let end_idx = self.instructions.len();
-                    self.patch(handler_idx, Instruction::PushHandler(end_idx));
+                    self.compile_node(&node.children[0]);
                 } else {
-                    let result_slot = format!("__try_result_{}", self.instructions.len());
-                    let error_slot = format!("__try_error_{}", self.instructions.len());
+                    let result_slot = format!("\0try_result_{}", self.instructions.len());
+                    let error_slot = format!("\0try_error_{}", self.instructions.len());
                     let finally_idx = if has_catch { 2 } else { 1 };
                     let finally_node = &node.children[finally_idx];
                     let handler_idx = self.instructions.len();
@@ -307,14 +350,14 @@ impl BytecodeCompiler {
                             Some(Value::Symbol(binding)) => binding,
                             _ => unreachable!(),
                         };
-                        self.push(
-                            Instruction::SetLocal(binding.symbol.name().to_string()),
-                            node.form.meta.clone(),
-                        );
-                        self.push(Instruction::Pop, node.form.meta.clone());
-                        let catch_throw_idx = self.instructions.len();
-                        self.push(Instruction::PushHandler(usize::MAX), node.form.meta.clone());
-                        self.compile_node(&node.children[1]);
+                        let catch_throw_idx = self
+                            .compile_catch(
+                                &binding.symbol,
+                                &node.children[1],
+                                &node.form.meta,
+                                true,
+                            )
+                            .expect("protected catch has a handler");
                         self.push(Instruction::PopHandler, node.form.meta.clone());
                         self.push(
                             Instruction::SetLocal(result_slot.clone()),
@@ -390,16 +433,6 @@ impl BytecodeCompiler {
     }
 }
 
-fn find_recur_targets(instructions: &[Instruction]) -> Vec<usize> {
-    let mut indices = Vec::new();
-    for (idx, instruction) in instructions.iter().enumerate() {
-        if matches!(instruction, Instruction::InvokeRecur(_)) {
-            indices.push(idx);
-        }
-    }
-    indices
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StackTraceFrame {
     pub ip: usize,
@@ -411,6 +444,18 @@ pub struct VmError {
     pub message: String,
     pub stacktrace: Vec<StackTraceFrame>,
 }
+
+impl std::fmt::Display for VmError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)?;
+        for frame in &self.stacktrace {
+            write!(f, " at {}", frame.span)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for VmError {}
 
 pub type SharedGlobals = Arc<Mutex<HashMap<Symbol, Value>>>;
 
@@ -507,16 +552,15 @@ impl Vm {
                     stack.push(value);
                 }
                 Instruction::Call(argc) | Instruction::TailCall(argc) => {
-                    let mut args = Vec::with_capacity(argc);
-                    for _ in 0..argc {
-                        args.push(stack.pop().ok_or_else(|| {
-                            self.error(program, ip, "stack underflow".to_string())
-                        })?);
+                    if argc >= stack.len() {
+                        return Err(self.error(
+                            program,
+                            ip,
+                            "call requires a callee and arguments".to_string(),
+                        ));
                     }
-                    args.reverse();
-                    let callee = stack
-                        .pop()
-                        .ok_or_else(|| self.error(program, ip, "missing callee".to_string()))?;
+                    let args = stack.split_off(stack.len() - argc);
+                    let callee = stack.pop().expect("callee checked before splitting args");
                     let result = match callee {
                         Value::Fn(function) | Value::Macro(function) => (function.func)(&args)
                             .map_err(|message| self.error(program, ip, message))?,
@@ -589,7 +633,7 @@ impl Vm {
                                 );
                             }
                             vm.run_with_locals(&body, frame)
-                                .map_err(|error| error.message)
+                                .map_err(|error| error.to_string())
                         }),
                         meta: None,
                     };
@@ -625,27 +669,32 @@ impl Vm {
                                 );
                             }
                             vm.run_with_locals(&method.body, frame)
-                                .map_err(|error| error.message)
+                                .map_err(|error| error.to_string())
                         }),
                         meta: None,
                     };
                     stack.push(Value::Fn(closure));
                 }
-                Instruction::InvokeRecur(bindings) => {
-                    let mut values = Vec::with_capacity(bindings.len());
-                    for _ in 0..bindings.len() {
-                        values.push(stack.pop().ok_or_else(|| {
-                            self.error(program, ip, "stack underflow".to_string())
-                        })?);
-                    }
-                    values.reverse();
-                    for (binding, value) in bindings.into_iter().zip(values) {
+                instruction @ (Instruction::InvokeRecur(_) | Instruction::RecurTo { .. }) => {
+                    let (bindings, target) = match instruction {
+                        Instruction::InvokeRecur(bindings) => (bindings, 0),
+                        Instruction::RecurTo { bindings, target } => (bindings, target),
+                        _ => unreachable!(),
+                    };
+                    let first_arg = stack.len().checked_sub(bindings.len()).ok_or_else(|| {
+                        self.error(
+                            program,
+                            ip,
+                            "recur arguments are missing from the stack".to_string(),
+                        )
+                    })?;
+                    for (binding, value) in bindings.into_iter().zip(stack.drain(first_arg..)) {
                         locals.insert(binding, value);
                     }
-                    ip = 0;
+                    ip = target;
                     continue;
                 }
-                Instruction::PushHandler(target) => handlers.push(target),
+                Instruction::PushHandler(target) => handlers.push((target, stack.len())),
                 Instruction::PopHandler => {
                     let _ = handlers.pop();
                 }
@@ -653,7 +702,8 @@ impl Vm {
                     let value = stack
                         .pop()
                         .ok_or_else(|| self.error(program, ip, "stack underflow".to_string()))?;
-                    if let Some(target) = handlers.pop() {
+                    if let Some((target, stack_depth)) = handlers.pop() {
+                        stack.truncate(stack_depth);
                         stack.push(value);
                         ip = target;
                         continue;
@@ -693,7 +743,7 @@ impl Vm {
     }
 }
 
-fn closure_methods(node: &AstNode) -> Vec<ClosureMethod> {
+fn closure_methods(node: &AstNode, enclosing: &BytecodeCompiler) -> Vec<ClosureMethod> {
     let method_params = match node.attrs.get("methods") {
         Some(Value::Vector(vector)) => vector
             .items
@@ -730,10 +780,29 @@ fn closure_methods(node: &AstNode) -> Vec<ClosureMethod> {
     node.children
         .iter()
         .enumerate()
-        .map(|(idx, body)| ClosureMethod {
-            params: method_params.get(idx).cloned().unwrap_or_default(),
-            rest: method_rests.get(idx).cloned().unwrap_or(None),
-            body: Box::new(emit(body)),
+        .map(|(idx, body)| {
+            let mut compiler = BytecodeCompiler {
+                local_slots: enclosing.local_slots.clone(),
+                next_slot: enclosing.next_slot,
+                ..BytecodeCompiler::default()
+            };
+            let params: Vec<_> = method_params
+                .get(idx)
+                .into_iter()
+                .flatten()
+                .map(|name| compiler.bind_local(name.clone()))
+                .collect();
+            let rest = method_rests
+                .get(idx)
+                .and_then(Option::as_ref)
+                .map(|name| compiler.bind_local(name.clone()));
+            let bindings = params.iter().chain(rest.iter()).cloned().collect();
+            compiler.recur_target = Some((bindings, 0));
+            ClosureMethod {
+                params,
+                rest,
+                body: Box::new(compiler.emit(body)),
+            }
         })
         .collect()
 }

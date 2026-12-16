@@ -174,3 +174,115 @@ fn metadata_reader_macro_desugars_into_with_meta_call() {
         other => panic!("expected explicit metadata map, got {other:?}"),
     }
 }
+
+#[test]
+fn discards_forms_between_comments_quotes_and_map_entries() {
+    let mut reader = Reader::new("#_ #_ 1 2\n' #_ :skip :keep\n{:a #_ [0] +3 #_ :unused} #_ nil");
+    let quoted = reader.read_form().unwrap().unwrap();
+    let FormKind::Quote(inner) = quoted.value else {
+        panic!("expected quote");
+    };
+    assert!(matches!(&inner.value, FormKind::Keyword(k) if k.name() == "keep"));
+    assert_eq!((quoted.meta.line, quoted.meta.column), (2, 1));
+
+    let map = reader.read_form().unwrap().unwrap();
+    let FormKind::Map(entries) = map.value else {
+        panic!("expected map");
+    };
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].1.value, FormKind::Int(3));
+    assert!(reader.read_form().unwrap().is_none());
+    let error = read_all("1\n #_ ; no form").unwrap_err();
+    assert!(error.message.contains("discard requires a following form"));
+    assert_eq!((error.meta.line, error.meta.column), (2, 2));
+    assert!(
+        read_all("[#_ (1] ]")
+            .unwrap_err()
+            .message
+            .contains("unexpected delimiter")
+    );
+}
+
+#[test]
+fn discarded_tagged_literals_do_not_invoke_registered_handlers() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed = Arc::clone(&calls);
+    let options = ReaderOptions {
+        tagged_literals: HashMap::from([(
+            "demo".to_string(),
+            Arc::new(move |form, _meta| {
+                observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(form)
+            }) as _,
+        )]),
+        ..ReaderOptions::default()
+    };
+    let forms = read_all_with_options("#_ [#demo 1 #?(:cljs #demo 2)] #demo 3", options).unwrap();
+    assert_eq!(forms.len(), 1);
+    assert_eq!(forms[0].value, FormKind::Int(3));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
+fn string_escapes_decode_unicode_scalars_and_preserve_source_spans() {
+    let forms = read_all(
+        r#""é\u0061\uD83D\uDE00\b\f\t\n\"\\"
+42"#,
+    )
+    .unwrap();
+    assert_eq!(
+        forms[0].value,
+        FormKind::String("éa😀\u{8}\u{c}\t\n\"\\".into())
+    );
+    assert_eq!((forms[0].meta.line, forms[0].meta.column), (1, 1));
+    assert_eq!(forms[1].meta.line, 2);
+    assert_eq!(forms[1].meta.column, 1);
+}
+
+#[test]
+fn malformed_escapes_report_the_backslash_location() {
+    for (source, message) in [
+        (r#""x\q""#, "unsupported string escape"),
+        (r#""x\u0z00""#, "four hexadecimal digits"),
+        (r#""x\u001""#, "four hexadecimal digits"),
+        (r#""x\uD800""#, "expected a low surrogate"),
+        (r#""x\uD800\u0061""#, "expected a low surrogate"),
+        (r#""x\uDC00""#, "invalid Unicode escape"),
+        ("\"x\\", "unterminated escape sequence"),
+    ] {
+        let error = read_all(source).unwrap_err();
+        assert!(error.message.contains(message), "{source}: {error}");
+        assert_eq!((error.meta.line, error.meta.column), (1, 3), "{source}");
+    }
+}
+
+#[test]
+fn map_splicing_checks_parity_and_does_not_match_qualified_features() {
+    let form = read_all("{:x 1 #?@(:compat/clorure [:ignored 7] :clj [:y 2])}")
+        .unwrap()
+        .remove(0);
+    let FormKind::Map(entries) = form.value else {
+        panic!("expected map");
+    };
+    assert_eq!(entries.len(), 2);
+    assert!(matches!(&entries[1].0.value, FormKind::Keyword(k) if k.name() == "y"));
+    assert_eq!(entries[1].1.value, FormKind::Int(2));
+    assert!(
+        read_all("{#?@(:clj [:y])}")
+            .unwrap_err()
+            .message
+            .contains("even number")
+    );
+    assert!(
+        read_all("#?@(:clj [1])")
+            .unwrap_err()
+            .message
+            .contains("inside collections")
+    );
+    assert!(
+        read_all("[#?@(:clj 1)]")
+            .unwrap_err()
+            .message
+            .contains("list or vector")
+    );
+}
