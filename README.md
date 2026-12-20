@@ -1,4 +1,4 @@
-# rust-clorure
+# clorure
 
 An experimental Clojure/ClojureScript reader, analyzer, and bytecode VM in Rust.
 The crate is a library; it has no standalone REPL executable. Use `Reader` to
