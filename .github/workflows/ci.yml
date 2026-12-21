@@ -26,10 +26,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-
+      - run: rustup toolchain install
 
       - name: Check formatting
         run: cargo fmt --all --check
