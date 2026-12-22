@@ -65,11 +65,7 @@ impl MacroError {
 
 impl std::fmt::Display for MacroError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{} at {}:{}",
-            self.message, self.meta.line, self.meta.column
-        )
+        write!(f, "{} at {}", self.message, self.meta)
     }
 }
 

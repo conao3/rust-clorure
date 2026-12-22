@@ -27,19 +27,24 @@ pub fn emit_with_manifest(node: &AstNode, manifest: &AotManifest) -> String {
         .iter()
         .filter_map(|instruction| match instruction {
             crate::clorure::backend::bytecode::Instruction::Const(value) => {
-                Some(format!("        {:?},", value))
+                Some(format!("        {:?},", format!("{value:?}")))
             }
             _ => None,
         })
         .collect::<Vec<_>>()
         .join("\n");
+    let const_slice = if consts.is_empty() {
+        "&[]".to_string()
+    } else {
+        format!("&[\n{consts}\n    ]")
+    };
     format!(
         "pub struct NamespaceSpec {{ pub name: &'static str }}\n\
          pub struct VarSpec {{ pub name: &'static str }}\n\
          pub struct ConstTable(pub &'static [&'static str]);\n\n\
          pub fn register_generated_ns() -> NamespaceSpec {{\n\
-             let _consts = ConstTable(&[\n{consts}\n             ]);\n\
-             let _entrypoints = {:?};\n\
+             let _consts = ConstTable({const_slice});\n\
+             let _entrypoints: &[&str] = &{:?};\n\
              NamespaceSpec {{ name: {:?} }}\n\
          }}\n",
         manifest.entrypoints, manifest.ns

@@ -251,3 +251,39 @@ fn analyzer_enforces_eval_policy_for_ns_and_defmacro() {
     .unwrap_err();
     assert!(macro_err.message.contains("not allowed"), "{macro_err}");
 }
+
+#[test]
+fn macro_error_display_includes_file_when_present() {
+    use rust_clorure::clorure::reader::{ReaderOptions, read_all_with_options};
+
+    let mut state = CompilerState::default();
+    defmacro(
+        &mut state,
+        Symbol::parse("demo.core/boom"),
+        FnValue {
+            name: Some(Symbol::parse("demo.core/boom")),
+            arity: 0,
+            func: Arc::new(|_| Err("macro exploded".to_string())),
+            meta: None,
+        },
+    );
+
+    let form = read_all_with_options(
+        "(boom)",
+        ReaderOptions {
+            file: Some("macro_test.cljs".to_string()),
+            ..ReaderOptions::default()
+        },
+    )
+    .unwrap()
+    .remove(0);
+    let mut expander = MacroExpander::default();
+    let err = expander
+        .macroexpand(
+            &form,
+            &state,
+            &AnalysisEnv::default().with_ns(Symbol::parse("demo.core")),
+        )
+        .unwrap_err();
+    assert_eq!(err.to_string(), "macro exploded at macro_test.cljs:1:1");
+}

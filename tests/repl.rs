@@ -670,8 +670,18 @@ fn session_loads_files_and_namespaces() {
 
 #[test]
 fn aot_backend_emits_registration_scaffold() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempGuard(std::path::PathBuf);
+    impl Drop for TempGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     let mut state = CompilerState::default();
-    let form = rust_clorure::clorure::reader::read_all("(def answer 42)")
+    let form = rust_clorure::clorure::reader::read_all("(def answer \"42 \\\"ok\\\"\")")
         .unwrap()
         .remove(0);
     let ast = analyze(form, &mut state, AnalysisEnv::default()).unwrap();
@@ -686,6 +696,43 @@ fn aot_backend_emits_registration_scaffold() {
     assert!(source.contains("register_generated_ns"));
     assert!(source.contains("ConstTable"));
     assert!(source.contains("demo.core"));
+    assert!(source.contains("_entrypoints: &[&str]"));
+
+    let empty_manifest_source = emit_with_manifest(&ast, &AotManifest::default());
+
+    let dir = std::env::temp_dir().join(format!(
+        "rust-clorure-aot-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let _guard = TempGuard(dir.clone());
+
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    for (idx, code) in [&source, &empty_manifest_source].into_iter().enumerate() {
+        let src_path = dir.join(format!("gen_{idx}.rs"));
+        let out_path = dir.join(format!("libgen_{idx}.rmeta"));
+        fs::write(&src_path, code).unwrap();
+        let output = std::process::Command::new(&rustc)
+            .args([
+                "--edition=2024",
+                "--crate-type",
+                "lib",
+                "--emit=metadata",
+                "-D",
+                "warnings",
+                "-o",
+            ])
+            .arg(&out_path)
+            .arg(&src_path)
+            .output()
+            .expect("rustc should run");
+        assert!(
+            output.status.success(),
+            "generated AOT Rust failed to compile:\n{code}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 fn eval_value(session: &mut Session, source: &str) -> Value {
@@ -793,7 +840,16 @@ fn repl_errors_include_source_locations_without_panicking_on_integer_overflow() 
     let overflow =
         repl::eval_str(&mut session, "(inc 9223372036854775807)", env.clone()).unwrap_err();
     assert!(overflow.contains("integer overflow in +"), "{overflow}");
-    assert!(overflow.contains("example.clj:1:1"), "{overflow}");
+    assert!(overflow.contains("clrs/core.cljs:"), "{overflow}");
+    assert!(
+        overflow.contains("called from example.clj:1:1"),
+        "{overflow}"
+    );
+    assert_eq!(
+        overflow.matches(" at ").count(),
+        1,
+        "expected single ' at ' location clause, got: {overflow}"
+    );
     let bad_escape = repl::eval_str(&mut session, "\n\"x\\q\"", env.clone()).unwrap_err();
     assert!(bad_escape.contains("example.clj:2:3"), "{bad_escape}");
     let bad_recur = repl::eval_str(&mut session, "(loop [x 1]\n  (recur))", env).unwrap_err();

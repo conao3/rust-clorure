@@ -464,14 +464,30 @@ pub struct VmError {
 impl std::fmt::Display for VmError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.message)?;
-        for frame in &self.stacktrace {
-            write!(f, " at {}", frame.span)?;
+        for (idx, frame) in self.stacktrace.iter().enumerate() {
+            if idx == 0 {
+                write!(f, " at {}", frame.span)?;
+            } else {
+                write!(f, ", called from {}", frame.span)?;
+            }
         }
         Ok(())
     }
 }
 
 impl std::error::Error for VmError {}
+
+thread_local! {
+    static PENDING_VM_ERROR: std::cell::RefCell<Option<VmError>> = const { std::cell::RefCell::new(None) };
+}
+
+fn record_nested_vm_error(error: VmError) -> String {
+    let formatted = error.to_string();
+    PENDING_VM_ERROR.with(|cell| {
+        *cell.borrow_mut() = Some(error);
+    });
+    formatted
+}
 
 pub type SharedGlobals = Arc<Mutex<HashMap<Symbol, Value>>>;
 
@@ -577,9 +593,23 @@ impl Vm {
                     }
                     let args = stack.split_off(stack.len() - argc);
                     let callee = stack.pop().expect("callee checked before splitting args");
+                    PENDING_VM_ERROR.with(|cell| {
+                        let _ = cell.borrow_mut().take();
+                    });
                     let result = match callee {
-                        Value::Fn(function) | Value::Macro(function) => (function.func)(&args)
-                            .map_err(|message| self.error(program, ip, message))?,
+                        Value::Fn(function) | Value::Macro(function) => {
+                            match (function.func)(&args) {
+                                Ok(value) => {
+                                    PENDING_VM_ERROR.with(|cell| {
+                                        let _ = cell.borrow_mut().take();
+                                    });
+                                    value
+                                }
+                                Err(message) => {
+                                    return Err(self.call_error(program, ip, message));
+                                }
+                            }
+                        }
                         other => {
                             return Err(self.error(
                                 program,
@@ -660,7 +690,7 @@ impl Vm {
                             frame.insert(rest.clone(), Value::list(args[params.len()..].to_vec()));
                         }
                         vm.run_with_locals(&body, frame)
-                            .map_err(|error| error.to_string())
+                            .map_err(record_nested_vm_error)
                     });
                     let _ = self_ref.set(Arc::downgrade(&func));
                     let closure = FnValue {
@@ -717,7 +747,7 @@ impl Vm {
                             );
                         }
                         vm.run_with_locals(&method.body, frame)
-                            .map_err(|error| error.to_string())
+                            .map_err(record_nested_vm_error)
                     });
                     let _ = self_ref.set(Arc::downgrade(&func));
                     let closure = FnValue {
@@ -778,6 +808,24 @@ impl Vm {
             .get(ip)
             .cloned()
             .unwrap_or_else(|| ReaderMeta::new(1, 1, 1, 1, None));
+        VmError {
+            message,
+            stacktrace: vec![StackTraceFrame { ip, span }],
+        }
+    }
+
+    fn call_error(&self, program: &BytecodeProgram, ip: usize, message: String) -> VmError {
+        let span = program
+            .source_map
+            .get(ip)
+            .cloned()
+            .unwrap_or_else(|| ReaderMeta::new(1, 1, 1, 1, None));
+        if let Some(mut inner) = PENDING_VM_ERROR.with(|cell| cell.borrow_mut().take())
+            && inner.to_string() == message
+        {
+            inner.stacktrace.push(StackTraceFrame { ip, span });
+            return inner;
+        }
         VmError {
             message,
             stacktrace: vec![StackTraceFrame { ip, span }],

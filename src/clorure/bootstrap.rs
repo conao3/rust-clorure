@@ -28,6 +28,7 @@ fn build_core_dump() -> CoreDump {
         &mut runtime_state,
         &core::core_source(),
         core::CORE_NS,
+        core::CORE_SOURCE_PATH,
     )
     .expect("core bootstrap source should evaluate");
     evaluate_bootstrap_source(
@@ -35,6 +36,7 @@ fn build_core_dump() -> CoreDump {
         &mut runtime_state,
         &core::core_macros_source(),
         core::CORE_MACROS_NS,
+        core::CORE_MACROS_SOURCE_PATH,
     )
     .expect("core macros bootstrap source should evaluate");
     promote_core_short_names(&mut state, &mut runtime_state);
@@ -96,22 +98,26 @@ fn evaluate_bootstrap_source(
     runtime_state: &mut HashMap<Symbol, Value>,
     source: &str,
     ns: &str,
+    path: &str,
 ) -> Result<(), String> {
-    let forms = reader::read_all(source).map_err(|error| error.message)?;
+    let options = reader::ReaderOptions {
+        file: Some(path.to_string()),
+        current_ns: ns.to_string(),
+        ..reader::ReaderOptions::default()
+    };
+    let forms =
+        reader::read_all_with_options(source, options).map_err(|error| error.to_string())?;
+    let mut env = AnalysisEnv::default().with_ns(Symbol::parse(ns));
+    env.file = Some(path.to_string());
     for form in forms {
-        let ast = analyzer::analyze(
-            form,
-            state,
-            AnalysisEnv::default().with_ns(Symbol::parse(ns)),
-        )
-        .map_err(|error| error.to_string())?;
+        let ast = analyzer::analyze(form, state, env.clone()).map_err(|error| error.to_string())?;
         let compiler::CompiledArtifact::Bytecode(program) =
             compiler::compile(&ast, compiler::BackendTarget::Bytecode)
         else {
             unreachable!();
         };
         let mut vm = Vm::with_globals(runtime_state.clone());
-        let value = vm.run(&program).map_err(|error| error.message)?;
+        let value = vm.run(&program).map_err(|error| error.to_string())?;
         *runtime_state = vm.snapshot_globals();
         for symbol in &program.produced_vars {
             state.register_var(

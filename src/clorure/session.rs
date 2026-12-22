@@ -307,7 +307,19 @@ impl Session {
             let source = self.loader.load_ns(ns)?;
             self.source_cache.insert(ns.to_string(), source.clone());
             self.preload_required_namespaces(&source, ns)?;
-            self.eval_str(&source, env.with_ns(ns.clone()))
+            let mut ns_env = env.with_ns(ns.clone());
+            if ns_env.file.is_none() {
+                ns_env.file = match ns.to_string().as_str() {
+                    crate::clorure::core::CORE_NS | "clorure.core" => {
+                        Some(crate::clorure::core::CORE_SOURCE_PATH.to_string())
+                    }
+                    crate::clorure::core::CORE_MACROS_NS => {
+                        Some(crate::clorure::core::CORE_MACROS_SOURCE_PATH.to_string())
+                    }
+                    _ => None,
+                };
+            }
+            self.eval_str(&source, ns_env)
         })();
         self.loading_namespaces.remove(ns);
         result
