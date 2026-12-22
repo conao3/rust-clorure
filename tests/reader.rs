@@ -317,3 +317,39 @@ fn slash_symbol_is_unqualified_and_invalid_literals_fail() {
         assert!(read_all(bad).is_err(), "expected reader error for {bad:?}");
     }
 }
+
+#[test]
+fn reader_handles_int_bounds_empty_map_nested_discard_splice_crlf_and_trailing_comment() {
+    let min_form = read_all("-9223372036854775808").unwrap();
+    assert_eq!(min_form[0].value, FormKind::Int(i64::MIN));
+    assert!(read_all("9223372036854775808").is_err());
+
+    let empty_map = read_all("{}").unwrap();
+    assert_eq!(empty_map[0].value, FormKind::Map(Vec::new()));
+
+    let nested =
+        read_all("#_ #_ 10 20 [1 #?@(:clorure [2 #_ 99 #?@(:clorure [3 4])] :clj [0]) 5]").unwrap();
+    assert_eq!(nested.len(), 1);
+    match &nested[0].value {
+        FormKind::Vector(items) => {
+            let ints: Vec<_> = items
+                .iter()
+                .map(|f| match f.value {
+                    FormKind::Int(v) => v,
+                    ref other => panic!("expected int, got {other:?}"),
+                })
+                .collect();
+            assert_eq!(ints, vec![1, 2, 3, 4, 5]);
+        }
+        other => panic!("expected vector, got {other:?}"),
+    }
+
+    let crlf_forms = read_all("alpha\r\n  beta\r\n:gamma").unwrap();
+    assert_eq!((crlf_forms[0].meta.line, crlf_forms[0].meta.column), (1, 1));
+    assert_eq!((crlf_forms[1].meta.line, crlf_forms[1].meta.column), (2, 3));
+    assert_eq!((crlf_forms[2].meta.line, crlf_forms[2].meta.column), (3, 1));
+
+    let trailing_comment = read_all("42 ; comment right until EOF").unwrap();
+    assert_eq!(trailing_comment.len(), 1);
+    assert_eq!(trailing_comment[0].value, FormKind::Int(42));
+}

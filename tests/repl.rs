@@ -454,16 +454,46 @@ fn repl_eval_and_analyze_return_incremental_results() {
     assert_eq!(rebound.return_value, Some(Value::Int(99)));
 }
 
+struct UniqueTempDir(std::path::PathBuf);
+
+impl UniqueTempDir {
+    fn new(prefix: &str) -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "rust-clorure-{prefix}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for UniqueTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn session_loads_files_and_namespaces() {
-    let mut session = Session::default();
-    let temp_root = std::env::temp_dir().join("rust-clorure-tests");
+    use rust_clorure::clorure::session::{FileSystemLoader, VmEvaluator};
+
+    let temp_dir = UniqueTempDir::new("ns");
+    let temp_root = temp_dir.path().to_path_buf();
+    let mut session = Session::new(
+        Arc::new(FileSystemLoader::with_roots(vec![temp_root.clone()])),
+        Arc::new(VmEvaluator),
+    );
     fs::create_dir_all(temp_root.join("demo")).unwrap();
     let file_path = temp_root.join("example.clj");
     fs::write(&file_path, "(def file-value 7)").unwrap();
 
-    let old_dir = std::env::current_dir().unwrap();
-    std::env::set_current_dir(&temp_root).unwrap();
     fs::write(temp_root.join("demo/core.clj"), "(def ns-value 8)").unwrap();
     fs::write(
         temp_root.join("demo/lib.cljs"),
@@ -664,22 +694,10 @@ fn session_loads_files_and_namespaces() {
             .get(&Symbol::parse("demo.fnapp/via-defn-rest")),
         Some(&rust_clorure::clorure::runtime::value::Value::Int(2))
     );
-
-    std::env::set_current_dir(old_dir).unwrap();
 }
 
 #[test]
 fn aot_backend_emits_registration_scaffold() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-    struct TempGuard(std::path::PathBuf);
-    impl Drop for TempGuard {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
     let mut state = CompilerState::default();
     let form = rust_clorure::clorure::reader::read_all("(def answer \"42 \\\"ok\\\"\")")
         .unwrap()
@@ -700,13 +718,8 @@ fn aot_backend_emits_registration_scaffold() {
 
     let empty_manifest_source = emit_with_manifest(&ast, &AotManifest::default());
 
-    let dir = std::env::temp_dir().join(format!(
-        "rust-clorure-aot-{}-{}",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::SeqCst)
-    ));
-    fs::create_dir_all(&dir).unwrap();
-    let _guard = TempGuard(dir.clone());
+    let temp_dir = UniqueTempDir::new("aot");
+    let dir = temp_dir.path();
 
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     for (idx, code) in [&source, &empty_manifest_source].into_iter().enumerate() {
@@ -1016,4 +1029,66 @@ fn semantics_fixes_cover_or_shadowing_self_fn_extend_type_and_nth() {
         .unwrap_err();
         assert!(err.contains("out of bounds"), "{bad_idx}: {err}");
     }
+}
+
+#[test]
+fn boundary_forms_finally_throw_and_multistage_closure_shadowing() {
+    let mut session = Session::default();
+
+    assert_eq!(
+        eval_value(&mut session, "-9223372036854775808"),
+        Value::Int(i64::MIN)
+    );
+    let max_plus_one =
+        repl::eval_str(&mut session, "9223372036854775808", AnalysisEnv::default()).unwrap_err();
+    assert!(
+        max_plus_one.contains("invalid integer literal"),
+        "{max_plus_one}"
+    );
+
+    let empties = eval_value(
+        &mut session,
+        "(vector (count {}) (do) ((fn [])) (let [x 1]))",
+    );
+    assert_eq!(
+        empties,
+        Value::vector(vec![Value::Int(0), Value::Nil, Value::Nil, Value::Nil])
+    );
+
+    let finally_throw = eval_value(
+        &mut session,
+        "(vector
+           (try
+             (try 10 (finally (throw 77)))
+             (catch e e))
+           (try
+             (try (throw 10) (catch e 20) (finally (throw 88)))
+             (catch e e)))",
+    );
+    assert_eq!(
+        finally_throw,
+        Value::vector(vec![Value::Int(77), Value::Int(88)])
+    );
+
+    let shadowed_closures = eval_value(
+        &mut session,
+        "(let [x 1
+               f1 (fn [y]
+                    (let [x (+ x y)
+                          f2 (fn [x]
+                               (let [f3 (fn [] x)]
+                                 (vector (f3) ((fn [x] x) 99))))]
+                      (vector x (f2 42))))]
+           (vector x (f1 10)))",
+    );
+    assert_eq!(
+        shadowed_closures,
+        Value::vector(vec![
+            Value::Int(1),
+            Value::vector(vec![
+                Value::Int(11),
+                Value::vector(vec![Value::Int(42), Value::Int(99)]),
+            ]),
+        ])
+    );
 }
