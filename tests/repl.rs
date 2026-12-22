@@ -799,3 +799,34 @@ fn repl_errors_include_source_locations_without_panicking_on_integer_overflow() 
     let bad_recur = repl::eval_str(&mut session, "(loop [x 1]\n  (recur))", env).unwrap_err();
     assert!(bad_recur.contains("example.clj:2:3"), "{bad_recur}");
 }
+
+#[test]
+fn filesystem_loader_rejects_path_traversal_namespaces() {
+    use rust_clorure::clorure::session::{FileSystemLoader, Loader};
+
+    let loader = FileSystemLoader::with_roots(vec![std::env::temp_dir()]);
+    for bad in [
+        "/tmp/pwn",
+        "foo..bar",
+        "../outside",
+        "a/b",
+        "a\\b",
+        ".hidden",
+        "trailing.",
+        "$macros",
+    ] {
+        let err = loader.load_ns(&Symbol::parse(bad)).unwrap_err();
+        assert!(
+            err.contains("invalid namespace name"),
+            "expected invalid namespace error for {bad:?}, got {err}"
+        );
+    }
+
+    let mut session = Session::default();
+    let deep_err =
+        repl::eval_str(&mut session, &"[".repeat(100_000), AnalysisEnv::default()).unwrap_err();
+    assert!(
+        deep_err.contains("maximum reader nesting depth"),
+        "{deep_err}"
+    );
+}

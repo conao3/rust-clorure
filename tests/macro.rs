@@ -134,3 +134,120 @@ fn expansion_budget_and_policy_are_enforced() {
     let generated = gensym(Some("tmp"));
     assert!(generated.name().starts_with("tmp__gensym__"));
 }
+
+#[test]
+fn self_recursive_macro_hits_max_depth() {
+    let mut state = CompilerState::default();
+    defmacro(
+        &mut state,
+        Symbol::parse("demo.core/spin"),
+        FnValue {
+            name: Some(Symbol::parse("demo.core/spin")),
+            arity: 0,
+            func: Arc::new(|_| {
+                let meta = ReaderMeta::new(1, 1, 1, 1, None);
+                Ok(Value::Form(Box::new(Form::new(
+                    FormKind::List(vec![Form::symbol(None, "spin", meta.clone())]),
+                    meta,
+                ))))
+            }),
+            meta: None,
+        },
+    );
+
+    let form = read_all("(spin)").unwrap().remove(0);
+    let err = analyze(
+        form,
+        &mut state,
+        AnalysisEnv::default().with_ns(Symbol::parse("demo.core")),
+    )
+    .unwrap_err();
+    assert!(
+        err.message.contains("macro expansion depth exceeded"),
+        "{err}"
+    );
+}
+
+#[test]
+fn binary_macro_hits_max_expansions_across_analyze_tree() {
+    let mut state = CompilerState::default();
+    defmacro(
+        &mut state,
+        Symbol::parse("demo.core/branch"),
+        FnValue {
+            name: Some(Symbol::parse("demo.core/branch")),
+            arity: 1,
+            func: Arc::new(|args| {
+                let [Value::Form(level)] = args else {
+                    return Err("branch expects one level".to_string());
+                };
+                let meta = level.meta.clone();
+                let FormKind::Int(n) = level.value else {
+                    return Err("expected int".to_string());
+                };
+                if n <= 0 {
+                    return Ok(Value::Form(Box::new(Form::new(FormKind::Int(1), meta))));
+                }
+                let child = Form::new(
+                    FormKind::List(vec![
+                        Form::symbol(None, "branch", meta.clone()),
+                        Form::new(FormKind::Int(n - 1), meta.clone()),
+                    ]),
+                    meta.clone(),
+                );
+                Ok(Value::Form(Box::new(Form::new(
+                    FormKind::List(vec![
+                        Form::symbol(None, "do", meta.clone()),
+                        child.clone(),
+                        child,
+                    ]),
+                    meta,
+                ))))
+            }),
+            meta: None,
+        },
+    );
+
+    let form = read_all("(branch 8)").unwrap().remove(0);
+    let err = analyze(
+        form,
+        &mut state,
+        AnalysisEnv::default().with_ns(Symbol::parse("demo.core")),
+    )
+    .unwrap_err();
+    assert!(
+        err.message.contains("macro expansion count exceeded"),
+        "{err}"
+    );
+}
+
+#[test]
+fn analyzer_enforces_eval_policy_for_ns_and_defmacro() {
+    let mut state = CompilerState::default();
+    let policy = EvalPolicy {
+        allow_namespace_definitions: false,
+        allow_macro_definitions: false,
+        ..EvalPolicy::default()
+    };
+    let mut expander = MacroExpander::new(ExpansionBudget::default(), policy);
+
+    let ns_form = read_all("(ns blocked.core)").unwrap().remove(0);
+    let ns_err = rust_clorure::clorure::analyzer::analyze_with_expander(
+        ns_form,
+        &mut state,
+        AnalysisEnv::default(),
+        &mut expander,
+    )
+    .unwrap_err();
+    assert!(ns_err.message.contains("not allowed"), "{ns_err}");
+
+    let macro_form = read_all("(defmacro blocked [] 1)").unwrap().remove(0);
+    let macro_err = rust_clorure::clorure::analyzer::analyze_with_expander(
+        macro_form,
+        &mut state,
+        AnalysisEnv::default(),
+        &mut expander,
+    )
+    .unwrap_err();
+    assert!(macro_err.message.contains("not allowed"), "{macro_err}");
+}

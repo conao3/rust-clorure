@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::clorure::analyzer::{AnalyzerError, analyze};
@@ -20,7 +20,50 @@ pub trait Loader: Send + Sync {
 }
 
 #[derive(Default)]
-pub struct FileSystemLoader;
+pub struct FileSystemLoader {
+    roots: Vec<PathBuf>,
+}
+
+impl FileSystemLoader {
+    pub fn with_roots(roots: Vec<PathBuf>) -> Self {
+        Self { roots }
+    }
+}
+
+fn validate_namespace_path(ns: &Symbol) -> Result<(PathBuf, &'static [&'static str]), String> {
+    if ns.is_qualified() {
+        return Err(format!("invalid namespace name '{ns}'"));
+    }
+    let raw = ns.name();
+    let (base, extensions): (&str, &'static [&'static str]) =
+        if let Some(trimmed) = raw.strip_suffix("$macros") {
+            (trimmed, &["cljc", "clj"])
+        } else {
+            (raw, &["cljs", "cljc", "clj"])
+        };
+    if base.is_empty() {
+        return Err(format!("invalid namespace name '{ns}'"));
+    }
+    let mut rel_path = PathBuf::new();
+    for segment in base.split('.') {
+        if segment.is_empty()
+            || segment == "."
+            || segment == ".."
+            || segment.contains(['/', '\\', ':', '\0'])
+        {
+            return Err(format!("invalid namespace name '{ns}'"));
+        }
+        rel_path.push(segment);
+    }
+    if rel_path.as_os_str().is_empty()
+        || !rel_path
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+    {
+        return Err(format!("invalid namespace name '{ns}'"));
+    }
+    Ok((rel_path, extensions))
+}
 
 impl Loader for FileSystemLoader {
     fn load_file(&self, path: &Path) -> Result<String, String> {
@@ -31,18 +74,21 @@ impl Loader for FileSystemLoader {
         if let Some(source) = crate::clorure::core::embedded_namespace_source(ns) {
             return Ok(source.to_string());
         }
-        let (stem, extensions): (String, &[&str]) = if ns.to_string().ends_with("$macros") {
-            (
-                ns.to_string().trim_end_matches("$macros").replace('.', "/"),
-                &["cljc", "clj"],
-            )
-        } else {
-            (ns.to_string().replace('.', "/"), &["cljs", "cljc", "clj"])
-        };
+        let (stem_path, extensions) = validate_namespace_path(ns)?;
+        let stem = stem_path.to_string_lossy();
         for ext in extensions {
             let relative = format!("{stem}.{ext}");
-            if let Ok(source) = fs::read_to_string(&relative) {
-                return Ok(source);
+            if self.roots.is_empty() {
+                if let Ok(source) = fs::read_to_string(&relative) {
+                    return Ok(source);
+                }
+            } else {
+                for root in &self.roots {
+                    let candidate = root.join(&relative);
+                    if let Ok(source) = fs::read_to_string(&candidate) {
+                        return Ok(source);
+                    }
+                }
             }
         }
         Err(format!("namespace source for '{ns}' was not found"))
@@ -104,7 +150,7 @@ impl Default for Session {
             source_cache: HashMap::new(),
             bytecode_cache: HashMap::new(),
             builtin_registry,
-            loader: Arc::new(FileSystemLoader),
+            loader: Arc::new(FileSystemLoader::default()),
             evaluator: Arc::new(VmEvaluator),
         };
         session

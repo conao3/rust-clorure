@@ -3,8 +3,10 @@ use crate::clorure::env::{
     AnalysisContext, AnalysisEnv, CompilerState, CompilerWarning, NamespaceAnalysis,
 };
 use crate::clorure::forms::{Form, FormKind, Symbol};
-use crate::clorure::macro_support::MacroExpander;
+use crate::clorure::macro_support::{CompileTimeEffect, MacroExpander};
 use crate::clorure::runtime::value::Value;
+
+const MAX_ANALYSIS_DEPTH: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnalyzerError {
@@ -36,7 +38,17 @@ pub fn analyze(
     state: &mut CompilerState,
     env: AnalysisEnv,
 ) -> Result<AstNode, AnalyzerError> {
-    analyze_at(form, state, env, None)
+    let mut expander = MacroExpander::default();
+    analyze_with_expander(form, state, env, &mut expander)
+}
+
+pub fn analyze_with_expander(
+    form: Form,
+    state: &mut CompilerState,
+    env: AnalysisEnv,
+    expander: &mut MacroExpander,
+) -> Result<AstNode, AnalyzerError> {
+    analyze_at(form, state, env, None, expander, 0)
 }
 
 // A recur target is only passed to forms in the tail position of its loop or method.
@@ -45,7 +57,16 @@ fn analyze_at(
     state: &mut CompilerState,
     env: AnalysisEnv,
     recur_arity: Option<usize>,
+    expander: &mut MacroExpander,
+    depth: usize,
 ) -> Result<AstNode, AnalyzerError> {
+    if depth >= MAX_ANALYSIS_DEPTH {
+        return Err(AnalyzerError::new(
+            format!("maximum analysis nesting depth ({MAX_ANALYSIS_DEPTH}) exceeded"),
+            form,
+        ));
+    }
+    let next_depth = depth + 1;
     match form.value.clone() {
         FormKind::Nil
         | FormKind::Bool(_)
@@ -56,7 +77,9 @@ fn analyze_at(
         | FormKind::Map(_) => analyze_constant(form, state, env),
         FormKind::Symbol(symbol) => analyze_symbol(form, symbol, state, env),
         FormKind::Quote(inner) => analyze_quote(form, inner.as_ref().clone(), state, env),
-        FormKind::List(items) => analyze_list(form, items, state, env, recur_arity),
+        FormKind::List(items) => {
+            analyze_list(form, items, state, env, recur_arity, expander, next_depth)
+        }
         FormKind::SyntaxQuote(inner) => analyze_quote(form, inner.as_ref().clone(), state, env),
         FormKind::Unquote(_) | FormKind::UnquoteSplicing(_) => Err(AnalyzerError::new(
             "unquote forms are only valid inside syntax-quote",
@@ -122,42 +145,50 @@ fn analyze_list(
     state: &mut CompilerState,
     env: AnalysisEnv,
     recur_arity: Option<usize>,
+    expander: &mut MacroExpander,
+    depth: usize,
 ) -> Result<AstNode, AnalyzerError> {
     if items.is_empty() {
         return analyze_constant(form, state, env);
     }
 
-    let mut expander = MacroExpander::default();
     if let Some(expanded) = expander
         .macroexpand_1(&form, state, &env)
         .map_err(|error| AnalyzerError::new(error.message, Form::new(FormKind::Nil, error.meta)))?
     {
-        return analyze_at(expanded, state, env.enter_macroexpansion(), recur_arity);
+        return analyze_at(
+            expanded,
+            state,
+            env.enter_macroexpansion(),
+            recur_arity,
+            expander,
+            depth,
+        );
     }
 
     let head = items[0].clone();
     if let FormKind::Symbol(symbol) = &head.value {
         return match symbol.to_string().as_str() {
-            "ns" => analyze_ns(form, &items[1..], state, env),
-            "def" => analyze_def(form, &items[1..], state, env),
-            "defmacro" => analyze_defmacro(form, &items[1..], state, env),
+            "ns" => analyze_ns(form, &items[1..], state, env, expander),
+            "def" => analyze_def(form, &items[1..], state, env, expander, depth),
+            "defmacro" => analyze_defmacro(form, &items[1..], state, env, expander, depth),
             "defprotocol" => analyze_defprotocol(form, &items[1..], state, env),
-            "extend-type" => analyze_extend_type(form, &items[1..], state, env),
-            "fn" => analyze_fn(form, &items[1..], state, env),
-            "let" => analyze_let(form, &items[1..], state, env, recur_arity),
-            "if" => analyze_if(form, &items[1..], state, env, recur_arity),
-            "do" => analyze_do(form, &items[1..], state, env, recur_arity),
-            "loop" => analyze_loop(form, &items[1..], state, env),
-            "recur" => analyze_recur(form, &items[1..], state, env, recur_arity),
+            "extend-type" => analyze_extend_type(form, &items[1..], state, env, expander, depth),
+            "fn" => analyze_fn(form, &items[1..], state, env, expander, depth),
+            "let" => analyze_let(form, &items[1..], state, env, recur_arity, expander, depth),
+            "if" => analyze_if(form, &items[1..], state, env, recur_arity, expander, depth),
+            "do" => analyze_do(form, &items[1..], state, env, recur_arity, expander, depth),
+            "loop" => analyze_loop(form, &items[1..], state, env, expander, depth),
+            "recur" => analyze_recur(form, &items[1..], state, env, recur_arity, expander, depth),
             "quote" => analyze_quote_special(form, &items[1..], state, env),
             "var" => analyze_var(form, &items[1..], state, env),
-            "try" => analyze_try(form, &items[1..], state, env),
-            "throw" => analyze_throw(form, &items[1..], state, env),
-            _ => analyze_invoke(form, items, state, env),
+            "try" => analyze_try(form, &items[1..], state, env, expander, depth),
+            "throw" => analyze_throw(form, &items[1..], state, env, expander, depth),
+            _ => analyze_invoke(form, items, state, env, expander, depth),
         };
     }
 
-    analyze_invoke(form, items, state, env)
+    analyze_invoke(form, items, state, env, expander, depth)
 }
 
 fn analyze_ns(
@@ -165,7 +196,11 @@ fn analyze_ns(
     args: &[Form],
     state: &mut CompilerState,
     env: AnalysisEnv,
+    expander: &MacroExpander,
 ) -> Result<AstNode, AnalyzerError> {
+    expander
+        .ensure_effect_allowed(CompileTimeEffect::DefineNamespace, form.meta.clone())
+        .map_err(|error| AnalyzerError::new(error.message, form.clone()))?;
     let ns_form = args
         .first()
         .cloned()
@@ -185,6 +220,8 @@ fn analyze_def(
     args: &[Form],
     state: &mut CompilerState,
     env: AnalysisEnv,
+    expander: &mut MacroExpander,
+    depth: usize,
 ) -> Result<AstNode, AnalyzerError> {
     if args.len() != 2 {
         return Err(AnalyzerError::new(
@@ -193,7 +230,7 @@ fn analyze_def(
         ));
     }
     let symbol = expect_symbol(args[0].clone())?;
-    let init = analyze(args[1].clone(), state, env.clone())?;
+    let init = analyze_at(args[1].clone(), state, env.clone(), None, expander, depth)?;
     let qualified = symbol.qualify(env.ns.to_string());
     state.register_var(qualified.clone(), Value::Nil);
     Ok(AstNode::new(AstOp::Def, env, form)
@@ -207,7 +244,12 @@ fn analyze_defmacro(
     args: &[Form],
     state: &mut CompilerState,
     env: AnalysisEnv,
+    expander: &mut MacroExpander,
+    depth: usize,
 ) -> Result<AstNode, AnalyzerError> {
+    expander
+        .ensure_effect_allowed(CompileTimeEffect::DefineMacro, form.meta.clone())
+        .map_err(|error| AnalyzerError::new(error.message, form.clone()))?;
     let (symbol_form, fn_form) = match args {
         [symbol, fn_form] => (symbol.clone(), fn_form.clone()),
         [symbol, params_form, body @ ..] => (
@@ -230,7 +272,7 @@ fn analyze_defmacro(
         }
     };
     let symbol = expect_symbol(symbol_form)?;
-    let init = analyze(fn_form, state, env.clone())?;
+    let init = analyze_at(fn_form, state, env.clone(), None, expander, depth)?;
     let qualified = symbol.qualify(env.ns.to_string());
     state.register_var(qualified.clone(), Value::Nil);
     Ok(AstNode::new(AstOp::DefMacro, env, form)
@@ -305,6 +347,8 @@ fn analyze_extend_type(
     args: &[Form],
     state: &mut CompilerState,
     env: AnalysisEnv,
+    expander: &mut MacroExpander,
+    depth: usize,
 ) -> Result<AstNode, AnalyzerError> {
     if args.len() < 3 {
         return Err(AnalyzerError::new(
@@ -355,7 +399,14 @@ fn analyze_extend_type(
             method_form.meta.clone(),
         );
         method_names.push(method_name);
-        method_nodes.push(analyze(fn_form, state, env.clone())?);
+        method_nodes.push(analyze_at(
+            fn_form,
+            state,
+            env.clone(),
+            None,
+            expander,
+            depth,
+        )?);
     }
 
     Ok(AstNode::new(AstOp::ExtendType, env, form)
@@ -374,6 +425,8 @@ fn analyze_fn(
     args: &[Form],
     state: &mut CompilerState,
     env: AnalysisEnv,
+    expander: &mut MacroExpander,
+    depth: usize,
 ) -> Result<AstNode, AnalyzerError> {
     let (name, methods) = parse_fn_methods(args, &form)?;
     let mut method_bodies = Vec::new();
@@ -392,6 +445,8 @@ fn analyze_fn(
             state,
             fn_env,
             Some(params.len() + usize::from(rest.is_some())),
+            expander,
+            depth,
         )?);
         method_params.push(Value::vector(
             params.into_iter().map(Value::symbol).collect(),
@@ -420,6 +475,8 @@ fn analyze_let(
     state: &mut CompilerState,
     env: AnalysisEnv,
     recur_arity: Option<usize>,
+    expander: &mut MacroExpander,
+    depth: usize,
 ) -> Result<AstNode, AnalyzerError> {
     let [bindings_form, body @ ..] = args else {
         return Err(AnalyzerError::new("let requires bindings and a body", form));
@@ -429,11 +486,25 @@ fn analyze_let(
     let mut let_env = env.clone();
     let mut children = Vec::new();
     for (symbol, init_form) in &bindings {
-        let init = analyze(init_form.clone(), state, let_env.clone())?;
+        let init = analyze_at(
+            init_form.clone(),
+            state,
+            let_env.clone(),
+            None,
+            expander,
+            depth,
+        )?;
         children.push(init);
         let_env = let_env.with_local(symbol.clone());
     }
-    children.push(analyze_do_body(body, state, let_env, recur_arity)?);
+    children.push(analyze_do_body(
+        body,
+        state,
+        let_env,
+        recur_arity,
+        expander,
+        depth,
+    )?);
 
     Ok(AstNode::new(AstOp::Let, env, form)
         .with_children(children)
@@ -454,6 +525,8 @@ fn analyze_if(
     state: &mut CompilerState,
     env: AnalysisEnv,
     recur_arity: Option<usize>,
+    expander: &mut MacroExpander,
+    depth: usize,
 ) -> Result<AstNode, AnalyzerError> {
     if !(2..=3).contains(&args.len()) {
         return Err(AnalyzerError::new(
@@ -461,15 +534,32 @@ fn analyze_if(
             form,
         ));
     }
-    let cond = analyze(args[0].clone(), state, env.clone())?;
-    let then_branch = analyze_at(args[1].clone(), state, env.clone(), recur_arity)?;
+    let cond = analyze_at(args[0].clone(), state, env.clone(), None, expander, depth)?;
+    let then_branch = analyze_at(
+        args[1].clone(),
+        state,
+        env.clone(),
+        recur_arity,
+        expander,
+        depth,
+    )?;
     let else_branch = if args.len() == 3 {
-        analyze_at(args[2].clone(), state, env.clone(), recur_arity)?
+        analyze_at(
+            args[2].clone(),
+            state,
+            env.clone(),
+            recur_arity,
+            expander,
+            depth,
+        )?
     } else {
-        analyze(
+        analyze_at(
             Form::new(FormKind::Nil, args[1].meta.clone()),
             state,
             env.clone(),
+            None,
+            expander,
+            depth,
         )?
     };
 
@@ -482,8 +572,10 @@ fn analyze_do(
     state: &mut CompilerState,
     env: AnalysisEnv,
     recur_arity: Option<usize>,
+    expander: &mut MacroExpander,
+    depth: usize,
 ) -> Result<AstNode, AnalyzerError> {
-    let body = analyze_do_body(args, state, env.clone(), recur_arity)?;
+    let body = analyze_do_body(args, state, env.clone(), recur_arity, expander, depth)?;
     Ok(AstNode::new(AstOp::Do, env, form).with_children(body.children))
 }
 
@@ -492,6 +584,8 @@ fn analyze_do_body(
     state: &mut CompilerState,
     env: AnalysisEnv,
     recur_arity: Option<usize>,
+    expander: &mut MacroExpander,
+    depth: usize,
 ) -> Result<AstNode, AnalyzerError> {
     let mut children = Vec::new();
     for (idx, form) in forms.iter().enumerate() {
@@ -506,6 +600,8 @@ fn analyze_do_body(
             state,
             env.with_context(context),
             if is_last { recur_arity } else { None },
+            expander,
+            depth,
         )?);
     }
     Ok(AstNode::new(
@@ -524,6 +620,8 @@ fn analyze_loop(
     args: &[Form],
     state: &mut CompilerState,
     env: AnalysisEnv,
+    expander: &mut MacroExpander,
+    depth: usize,
 ) -> Result<AstNode, AnalyzerError> {
     let [bindings_form, body @ ..] = args else {
         return Err(AnalyzerError::new(
@@ -535,7 +633,14 @@ fn analyze_loop(
     let mut loop_env = env.clone();
     let mut children = Vec::new();
     for (symbol, init_form) in &bindings {
-        children.push(analyze(init_form.clone(), state, loop_env.clone())?);
+        children.push(analyze_at(
+            init_form.clone(),
+            state,
+            loop_env.clone(),
+            None,
+            expander,
+            depth,
+        )?);
         loop_env = loop_env.with_local(symbol.clone());
     }
     let arity = bindings.len();
@@ -544,6 +649,8 @@ fn analyze_loop(
         state,
         loop_env.enter_loop().with_context(AnalysisContext::Return),
         Some(arity),
+        expander,
+        depth,
     )?);
     Ok(AstNode::new(AstOp::Loop, env, form)
         .with_children(children)
@@ -564,6 +671,8 @@ fn analyze_recur(
     state: &mut CompilerState,
     env: AnalysisEnv,
     recur_arity: Option<usize>,
+    expander: &mut MacroExpander,
+    depth: usize,
 ) -> Result<AstNode, AnalyzerError> {
     let Some(arity) = recur_arity else {
         return Err(AnalyzerError::new(
@@ -579,7 +688,14 @@ fn analyze_recur(
     }
     let mut children = Vec::new();
     for arg in args {
-        children.push(analyze(arg.clone(), state, env.clone())?);
+        children.push(analyze_at(
+            arg.clone(),
+            state,
+            env.clone(),
+            None,
+            expander,
+            depth,
+        )?);
     }
     Ok(AstNode::new(AstOp::Recur, env, form).with_children(children))
 }
@@ -615,6 +731,8 @@ fn analyze_try(
     args: &[Form],
     state: &mut CompilerState,
     env: AnalysisEnv,
+    expander: &mut MacroExpander,
+    depth: usize,
 ) -> Result<AstNode, AnalyzerError> {
     if args.is_empty() {
         return Err(AnalyzerError::new("try requires a body", form));
@@ -662,7 +780,7 @@ fn analyze_try(
         }
     }
 
-    let body = analyze_do_body(&body_forms, state, env.clone(), None)?;
+    let body = analyze_do_body(&body_forms, state, env.clone(), None, expander, depth)?;
     let mut children = vec![body];
     let mut catch_binding = None;
 
@@ -678,7 +796,7 @@ fn analyze_try(
         };
         let binding = expect_local_symbol(binding_form.clone())?;
         let catch_env = env.with_local(binding.clone());
-        let handler = analyze_do_body(handler_body, state, catch_env, None)?;
+        let handler = analyze_do_body(handler_body, state, catch_env, None, expander, depth)?;
         catch_binding = Some(binding);
         children.push(handler);
     }
@@ -699,7 +817,8 @@ fn analyze_try(
                 finally_form.clone(),
             ));
         }
-        let finally_node = analyze_do_body(finally_body, state, env.clone(), None)?;
+        let finally_node =
+            analyze_do_body(finally_body, state, env.clone(), None, expander, depth)?;
         children.push(finally_node);
     }
 
@@ -715,11 +834,13 @@ fn analyze_throw(
     args: &[Form],
     state: &mut CompilerState,
     env: AnalysisEnv,
+    expander: &mut MacroExpander,
+    depth: usize,
 ) -> Result<AstNode, AnalyzerError> {
     if args.len() != 1 {
         return Err(AnalyzerError::new("throw requires one argument", form));
     }
-    let value = analyze(args[0].clone(), state, env.clone())?;
+    let value = analyze_at(args[0].clone(), state, env.clone(), None, expander, depth)?;
     Ok(AstNode::new(AstOp::Throw, env, form).with_children(vec![value]))
 }
 
@@ -728,10 +849,12 @@ fn analyze_invoke(
     items: Vec<Form>,
     state: &mut CompilerState,
     env: AnalysisEnv,
+    expander: &mut MacroExpander,
+    depth: usize,
 ) -> Result<AstNode, AnalyzerError> {
     let mut children = Vec::with_capacity(items.len());
     for item in items {
-        children.push(analyze(item, state, env.clone())?);
+        children.push(analyze_at(item, state, env.clone(), None, expander, depth)?);
     }
     Ok(AstNode::new(AstOp::Invoke, env, form).with_children(children))
 }

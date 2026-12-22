@@ -286,3 +286,13 @@ fn map_splicing_checks_parity_and_does_not_match_qualified_features() {
             .contains("list or vector")
     );
 }
+
+#[test]
+fn deeply_nested_input_returns_depth_error_instead_of_overflowing_stack() {
+    let deep = "[".repeat(100_000);
+    let error = read_all(&deep).unwrap_err();
+    assert!(
+        error.message.contains("maximum reader nesting depth"),
+        "{error}"
+    );
+}

@@ -34,6 +34,7 @@ pub struct ReaderOptions {
     pub file: Option<String>,
     pub current_ns: String,
     pub tagged_literals: HashMap<String, TaggedLiteralHandler>,
+    pub max_depth: usize,
 }
 
 impl std::fmt::Debug for ReaderOptions {
@@ -42,6 +43,7 @@ impl std::fmt::Debug for ReaderOptions {
             .field("file", &self.file)
             .field("current_ns", &self.current_ns)
             .field("tagged_literals", &self.tagged_literals.len())
+            .field("max_depth", &self.max_depth)
             .finish()
     }
 }
@@ -52,6 +54,7 @@ impl Default for ReaderOptions {
             file: None,
             current_ns: "user".to_string(),
             tagged_literals: HashMap::new(),
+            max_depth: 128,
         }
     }
 }
@@ -75,6 +78,7 @@ pub struct Reader {
     cursor: Cursor,
     last_consumed: Option<Cursor>,
     suppress_tagged_literals: bool,
+    depth: usize,
     options: ReaderOptions,
 }
 
@@ -94,6 +98,7 @@ impl Reader {
             },
             last_consumed: None,
             suppress_tagged_literals: false,
+            depth: 0,
             options,
         }
     }
@@ -113,57 +118,69 @@ impl Reader {
     }
 
     fn read_item(&mut self, in_collection: bool) -> ReaderResult<ParsedItem> {
-        self.skip_ignored()?;
-        if self.eof() {
-            return Err(self.error_here("unexpected end of input"));
+        self.depth += 1;
+        if self.depth > self.options.max_depth {
+            self.depth -= 1;
+            return Err(self.error_here(format!(
+                "maximum reader nesting depth ({}) exceeded",
+                self.options.max_depth
+            )));
         }
+        let result = (|| {
+            self.skip_ignored()?;
+            if self.eof() {
+                return Err(self.error_here("unexpected end of input"));
+            }
 
-        let start = self.cursor;
-        let ch = self
-            .peek()
-            .ok_or_else(|| self.error_here("unexpected end of input"))?;
-        match ch {
-            '^' => self.read_metadata(),
-            '\'' => {
-                self.bump();
-                let item = self.read_item(false)?;
-                let inner = self.expect_form(item)?;
-                Ok(ParsedItem::Form(
-                    self.wrap_form(FormKind::Quote(Box::new(inner)), start),
-                ))
-            }
-            '`' => {
-                self.bump();
-                let item = self.read_item(false)?;
-                let inner = self.expect_form(item)?;
-                let expanded = self.expand_syntax_quote(inner)?;
-                Ok(ParsedItem::Form(self.wrap_form(
-                    FormKind::SyntaxQuote(Box::new(expanded)),
-                    start,
-                )))
-            }
-            '~' => {
-                self.bump();
-                let value = if self.peek() == Some('@') {
+            let start = self.cursor;
+            let ch = self
+                .peek()
+                .ok_or_else(|| self.error_here("unexpected end of input"))?;
+            match ch {
+                '^' => self.read_metadata(),
+                '\'' => {
                     self.bump();
                     let item = self.read_item(false)?;
                     let inner = self.expect_form(item)?;
-                    FormKind::UnquoteSplicing(Box::new(inner))
-                } else {
+                    Ok(ParsedItem::Form(
+                        self.wrap_form(FormKind::Quote(Box::new(inner)), start),
+                    ))
+                }
+                '`' => {
+                    self.bump();
                     let item = self.read_item(false)?;
                     let inner = self.expect_form(item)?;
-                    FormKind::Unquote(Box::new(inner))
-                };
-                Ok(ParsedItem::Form(self.wrap_form(value, start)))
+                    let expanded = self.expand_syntax_quote(inner)?;
+                    Ok(ParsedItem::Form(self.wrap_form(
+                        FormKind::SyntaxQuote(Box::new(expanded)),
+                        start,
+                    )))
+                }
+                '~' => {
+                    self.bump();
+                    let value = if self.peek() == Some('@') {
+                        self.bump();
+                        let item = self.read_item(false)?;
+                        let inner = self.expect_form(item)?;
+                        FormKind::UnquoteSplicing(Box::new(inner))
+                    } else {
+                        let item = self.read_item(false)?;
+                        let inner = self.expect_form(item)?;
+                        FormKind::Unquote(Box::new(inner))
+                    };
+                    Ok(ParsedItem::Form(self.wrap_form(value, start)))
+                }
+                '(' => self.read_list(),
+                '[' => self.read_vector(),
+                '{' => self.read_map(),
+                '"' => self.read_string(),
+                ')' | ']' | '}' => Err(self.error_here(format!("unexpected delimiter '{ch}'"))),
+                '#' => self.read_dispatch(in_collection),
+                _ => self.read_atom(),
             }
-            '(' => self.read_list(),
-            '[' => self.read_vector(),
-            '{' => self.read_map(),
-            '"' => self.read_string(),
-            ')' | ']' | '}' => Err(self.error_here(format!("unexpected delimiter '{ch}'"))),
-            '#' => self.read_dispatch(in_collection),
-            _ => self.read_atom(),
-        }
+        })();
+        self.depth -= 1;
+        result
     }
 
     fn read_metadata(&mut self) -> ReaderResult<ParsedItem> {
