@@ -2,5 +2,12 @@
 name = "rust_clorure"
 version = "0.1.0"
 edition = "2024"
+description = "Embeddable pure-Rust Clojure/ClojureScript (.cljc) reader, analyzer, and bytecode VM"
+license = "Apache-2.0"
+repository = "https://github.com/conao3/rust-clorure"
+readme = "README.md"
+keywords = ["clojure", "clojurescript", "cljc", "interpreter", "vm"]
+categories = ["compilers", "parser-implementations"]
+publish = false
 
 [dependencies]
