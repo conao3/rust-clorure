@@ -152,6 +152,14 @@ fn analyze_list(
         return analyze_constant(form, state, env);
     }
 
+    let head = items[0].clone();
+    if let FormKind::Symbol(symbol) = &head.value
+        && !symbol.is_qualified()
+        && env.locals.contains_key(symbol.name())
+    {
+        return analyze_invoke(form, items, state, env, expander, depth);
+    }
+
     if let Some(expanded) = expander
         .macroexpand_1(&form, state, &env)
         .map_err(|error| AnalyzerError::new(error.message, Form::new(FormKind::Nil, error.meta)))?
@@ -166,9 +174,10 @@ fn analyze_list(
         );
     }
 
-    let head = items[0].clone();
-    if let FormKind::Symbol(symbol) = &head.value {
-        return match symbol.to_string().as_str() {
+    if let FormKind::Symbol(symbol) = &head.value
+        && !symbol.is_qualified()
+    {
+        return match symbol.name() {
             "ns" => analyze_ns(form, &items[1..], state, env, expander),
             "def" => analyze_def(form, &items[1..], state, env, expander, depth),
             "defmacro" => analyze_defmacro(form, &items[1..], state, env, expander, depth),
@@ -357,7 +366,14 @@ fn analyze_extend_type(
         ));
     }
     let target_type = expect_symbol(args[0].clone())?;
-    let protocol = expect_symbol(args[1].clone())?.qualify(env.ns.to_string());
+    let protocol_sym = expect_symbol(args[1].clone())?;
+    let resolved_protocol = resolve_symbol(state, &env, &protocol_sym);
+    let protocol = if resolved_protocol.is_qualified() {
+        resolved_protocol
+    } else {
+        resolved_protocol.qualify(env.ns.to_string())
+    };
+    let protocol_ns = protocol.namespace().map(str::to_string);
 
     let mut method_names = Vec::new();
     let mut method_nodes = Vec::new();
@@ -374,7 +390,15 @@ fn analyze_extend_type(
                 method_form.clone(),
             ));
         };
-        let method_name = expect_symbol(method_name_form)?.qualify(env.ns.to_string());
+        let method_sym = expect_symbol(method_name_form)?;
+        let resolved_method = resolve_symbol(state, &env, &method_sym);
+        let method_name = if resolved_method.is_qualified() {
+            resolved_method
+        } else if let Some(ref proto_ns) = protocol_ns {
+            resolved_method.qualify(proto_ns.clone())
+        } else {
+            resolved_method.qualify(env.ns.to_string())
+        };
         let Some(params_form) = items.get(1).cloned() else {
             return Err(AnalyzerError::new(
                 "extend-type methods require an argument vector",
@@ -434,6 +458,11 @@ fn analyze_fn(
     let mut method_rests = Vec::new();
     for (params, rest, body_forms) in methods {
         let mut fn_env = env.with_context(AnalysisContext::Return);
+        if let Some(ref self_name) = name
+            && !self_name.is_qualified()
+        {
+            fn_env = fn_env.with_local(self_name.clone());
+        }
         for param in &params {
             fn_env = fn_env.with_local(param.clone());
         }
@@ -747,7 +776,7 @@ fn analyze_try(
             FormKind::List(items)
                 if items
                     .first()
-                    .is_some_and(|first| matches!(&first.value, FormKind::Symbol(symbol) if symbol.name() == "catch")) =>
+                    .is_some_and(|first| matches!(&first.value, FormKind::Symbol(symbol) if !symbol.is_qualified() && symbol.name() == "catch")) =>
             {
                 if catch_clause.is_some() || finally_clause.is_some() {
                     return Err(AnalyzerError::new(
@@ -760,7 +789,7 @@ fn analyze_try(
             FormKind::List(items)
                 if items
                     .first()
-                    .is_some_and(|first| matches!(&first.value, FormKind::Symbol(symbol) if symbol.name() == "finally")) =>
+                    .is_some_and(|first| matches!(&first.value, FormKind::Symbol(symbol) if !symbol.is_qualified() && symbol.name() == "finally")) =>
             {
                 if finally_clause.is_some() {
                     return Err(AnalyzerError::new(
@@ -1010,6 +1039,9 @@ fn parse_ns_metadata(
             ));
         };
 
+        if kind.namespace().is_some() {
+            continue;
+        }
         match kind.name() {
             "require" => {
                 for spec in &items[1..] {
@@ -1152,10 +1184,15 @@ fn parse_require_spec(form: Form, macro_only: bool) -> Result<RequireSpec, Analy
                 items[idx].clone(),
             ));
         };
-        let option = keyword.name();
         let value = items.get(idx + 1).cloned().ok_or_else(|| {
             AnalyzerError::new("require option is missing a value", items[idx].clone())
         })?;
+        let option = if keyword.namespace().is_none() {
+            keyword.name()
+        } else {
+            idx += 2;
+            continue;
+        };
         match option {
             "as" => {
                 spec.alias = Some(expect_symbol(value)?.to_string());
@@ -1200,10 +1237,12 @@ struct ReferSpec {
 
 fn parse_refer_value(form: Form) -> Result<ReferSpec, AnalyzerError> {
     match form.value {
-        FormKind::Keyword(keyword) if keyword.name() == "all" => Ok(ReferSpec {
-            symbols: Vec::new(),
-            all: true,
-        }),
+        FormKind::Keyword(keyword) if keyword.namespace().is_none() && keyword.name() == "all" => {
+            Ok(ReferSpec {
+                symbols: Vec::new(),
+                all: true,
+            })
+        }
         FormKind::Vector(items) => Ok(ReferSpec {
             symbols: items
                 .into_iter()

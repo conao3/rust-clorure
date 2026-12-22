@@ -15,6 +15,9 @@ impl Symbol {
     }
 
     pub fn parse(input: &str) -> Self {
+        if input == "/" {
+            return Self::new(None, "/");
+        }
         if let Some((namespace, name)) = input.split_once('/') {
             Self::new(Some(namespace.to_string()), name.to_string())
         } else {

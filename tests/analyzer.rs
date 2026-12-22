@@ -315,3 +315,42 @@ fn rejects_recur_outside_tail_position_and_reports_arity_with_its_span() {
     assert_eq!(error.message, "recur expects 2 argument(s), got 1");
     assert_eq!((error.form.meta.line, error.form.meta.column), (2, 3));
 }
+
+#[test]
+fn locals_shadow_special_forms_and_macros_and_qualified_clauses_are_not_special() {
+    let shadowed_if = read_all("(let [if (fn [a b] a)] (if 10 20))")
+        .unwrap()
+        .remove(0);
+    let mut state = CompilerState::default();
+    let ast = analyze(shadowed_if, &mut state, AnalysisEnv::default()).unwrap();
+    assert_eq!(ast.op, AstOp::Let);
+    let body = &ast.children[1];
+    assert_eq!(body.children[0].op, AstOp::Invoke);
+
+    let mut expander = rust_clorure::clorure::macro_support::MacroExpander::default();
+    state.register_macro(
+        Symbol::parse("clrs.core$macros/when"),
+        rust_clorure::clorure::runtime::value::FnValue {
+            name: Some(Symbol::parse("when")),
+            arity: 2,
+            func: std::sync::Arc::new(|_| Ok(Value::Int(0))),
+            meta: None,
+        },
+    );
+    let call_form = read_all("(when 1 2)").unwrap().remove(0);
+    let env_with_local = AnalysisEnv::default().with_local(Symbol::parse("when"));
+    assert_eq!(
+        expander
+            .macroexpand_1(&call_form, &state, &env_with_local)
+            .unwrap(),
+        None
+    );
+
+    let qualified_catch = read_all("(try (foo/catch 1) (catch e e))")
+        .unwrap()
+        .remove(0);
+    let try_ast = analyze(qualified_catch, &mut state, AnalysisEnv::default()).unwrap();
+    assert_eq!(try_ast.op, AstOp::Try);
+    assert_eq!(try_ast.children.len(), 2);
+    assert_eq!(try_ast.children[0].children[0].op, AstOp::Invoke);
+}

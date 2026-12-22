@@ -107,6 +107,9 @@ impl MacroExpander {
         else {
             return Ok(None);
         };
+        if !symbol.is_qualified() && env.locals.contains_key(symbol.name()) {
+            return Ok(None);
+        }
 
         let resolved = resolve_macro(state, env, symbol);
         let Some(Value::Macro(function)) = resolved else {

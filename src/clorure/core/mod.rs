@@ -558,15 +558,29 @@ fn expand_or(forms: &[Form]) -> Form {
     match forms {
         [] => Form::new(FormKind::Nil, default_meta()),
         [single] => single.clone(),
-        [first, rest @ ..] => Form::new(
-            FormKind::List(vec![
-                Form::symbol(None, "if", first.meta.clone()),
-                first.clone(),
-                first.clone(),
-                expand_or(rest),
-            ]),
-            first.meta.clone(),
-        ),
+        [first, rest @ ..] => {
+            let temp = crate::clorure::macro_support::gensym(Some("or__"));
+            let temp_form = Form::new(FormKind::Symbol(temp), first.meta.clone());
+            Form::new(
+                FormKind::List(vec![
+                    Form::symbol(None, "let", first.meta.clone()),
+                    Form::new(
+                        FormKind::Vector(vec![temp_form.clone(), first.clone()]),
+                        first.meta.clone(),
+                    ),
+                    Form::new(
+                        FormKind::List(vec![
+                            Form::symbol(None, "if", first.meta.clone()),
+                            temp_form.clone(),
+                            temp_form,
+                            expand_or(rest),
+                        ]),
+                        first.meta.clone(),
+                    ),
+                ]),
+                first.meta.clone(),
+            )
+        }
     }
 }
 
@@ -574,7 +588,11 @@ fn expand_cond(clauses: &[Form]) -> Form {
     match clauses {
         [] => Form::new(FormKind::Nil, default_meta()),
         [test, expr, rest @ ..] => {
-            if matches!(&test.value, FormKind::Keyword(keyword) if keyword.name() == "else") {
+            if matches!(
+                &test.value,
+                FormKind::Keyword(keyword)
+                    if keyword.namespace().is_none() && keyword.name() == "else"
+            ) {
                 return expr.clone();
             }
             Form::new(
@@ -602,12 +620,17 @@ fn core_builtin(name: &str) -> BuiltinFn {
         }),
         "vector" => Arc::new(|args, _| Ok(Value::vector(args.to_vec()))),
         "list" => Arc::new(|args, _| Ok(Value::list(args.to_vec()))),
-        "count" => Arc::new(|args, _| match args {
-            [Value::List(list)] => Ok(Value::Int(list.items.len() as i64)),
-            [Value::Vector(vector)] => Ok(Value::Int(vector.items.len() as i64)),
-            [Value::Map(map)] => Ok(Value::Int(map.entries.len() as i64)),
-            [Value::Set(set)] => Ok(Value::Int(set.entries.len() as i64)),
-            _ => Err(BuiltinError::new("count expects one collection")),
+        "count" => Arc::new(|args, _| {
+            let len = match args {
+                [Value::List(list)] => list.items.len(),
+                [Value::Vector(vector)] => vector.items.len(),
+                [Value::Map(map)] => map.entries.len(),
+                [Value::Set(set)] => set.entries.len(),
+                _ => return Err(BuiltinError::new("count expects one collection")),
+            };
+            i64::try_from(len)
+                .map(Value::Int)
+                .map_err(|_| BuiltinError::new("count overflow"))
         }),
         "first" => Arc::new(|args, _| match args {
             [Value::List(list)] => Ok(list.items.first().cloned().unwrap_or(Value::Nil)),
@@ -644,16 +667,23 @@ fn core_builtin(name: &str) -> BuiltinFn {
             _ => Err(BuiltinError::new("conj expects a list/vector and a value")),
         }),
         "nth" => Arc::new(|args, _| match args {
-            [Value::Vector(vector), Value::Int(index)] => vector
-                .items
-                .get(*index as usize)
-                .cloned()
-                .ok_or_else(|| BuiltinError::new("nth index out of bounds")),
-            [Value::List(list), Value::Int(index)] => list
-                .items
-                .get(*index as usize)
-                .cloned()
-                .ok_or_else(|| BuiltinError::new("nth index out of bounds")),
+            [Value::Vector(vector), Value::Int(index)] => {
+                let idx = usize::try_from(*index)
+                    .map_err(|_| BuiltinError::new("nth index out of bounds"))?;
+                vector
+                    .items
+                    .get(idx)
+                    .cloned()
+                    .ok_or_else(|| BuiltinError::new("nth index out of bounds"))
+            }
+            [Value::List(list), Value::Int(index)] => {
+                let idx = usize::try_from(*index)
+                    .map_err(|_| BuiltinError::new("nth index out of bounds"))?;
+                list.items
+                    .get(idx)
+                    .cloned()
+                    .ok_or_else(|| BuiltinError::new("nth index out of bounds"))
+            }
             _ => Err(BuiltinError::new("nth expects a list/vector and an index")),
         }),
         "boolean" => Arc::new(|args, _| match args {

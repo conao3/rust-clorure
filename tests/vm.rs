@@ -83,3 +83,26 @@ fn bytecode_try_catch_finally_preserves_caught_result() {
     let result = vm.run(&program).unwrap();
     assert_eq!(result, Value::Int(7));
 }
+
+#[test]
+fn bytecode_named_multi_arity_fn_supports_self_call_and_param_shadowing() {
+    let mut state = CompilerState::default();
+    state.register_var(
+        Symbol::parse("+"),
+        Value::Fn(FnValue {
+            name: Some(Symbol::parse("+")),
+            arity: 2,
+            func: Arc::new(|args| match args {
+                [Value::Int(a), Value::Int(b)] => Ok(Value::Int(a + b)),
+                _ => Err("bad args".to_string()),
+            }),
+            meta: None,
+        }),
+    );
+    let program = compile("((fn add ([x] (add x 10)) ([x y] (+ x y))) 5)", &mut state);
+    let mut vm = Vm::with_globals(state.vars.clone());
+    assert_eq!(vm.run(&program).unwrap(), Value::Int(15));
+
+    let shadowed = compile("((fn f [f] f) 99)", &mut state);
+    assert_eq!(vm.run(&shadowed).unwrap(), Value::Int(99));
+}

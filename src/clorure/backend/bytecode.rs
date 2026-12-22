@@ -1,9 +1,12 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::clorure::ast::{AstNode, AstOp};
 use crate::clorure::forms::{ReaderMeta, Symbol};
-use crate::clorure::runtime::value::{FnValue, Value};
+use crate::clorure::runtime::value::{FnValue, NativeFn, Value};
+
+type WeakNativeFn = Weak<dyn Fn(&[Value]) -> Result<Value, String> + Send + Sync>;
+type SelfFnCell = Arc<OnceLock<WeakNativeFn>>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClosureMethod {
@@ -25,12 +28,14 @@ pub enum Instruction {
     Jump(usize),
     BranchNil(usize),
     MakeClosure {
+        self_name: Option<String>,
         params: Vec<String>,
         rest: Option<String>,
         body: Box<BytecodeProgram>,
         captured: Vec<String>,
     },
     MakeMultiClosure {
+        self_name: Option<String>,
         methods: Vec<ClosureMethod>,
         captured: Vec<String>,
     },
@@ -184,7 +189,16 @@ impl BytecodeCompiler {
             AstOp::Fn => {
                 let mut captures = self.local_slots.values().cloned().collect::<Vec<_>>();
                 captures.sort_unstable();
-                let methods = closure_methods(node, self);
+                let self_binding = match node.attrs.get("name") {
+                    Some(Value::Symbol(symbol)) if !symbol.symbol.is_qualified() => {
+                        let slot = format!("\0self_{}", self.next_slot);
+                        self.next_slot += 1;
+                        Some((symbol.symbol.name().to_string(), slot))
+                    }
+                    _ => None,
+                };
+                let self_slot = self_binding.as_ref().map(|(_, slot)| slot.clone());
+                let methods = closure_methods(node, self, self_binding.as_ref());
                 if methods.len() <= 1 {
                     let method = methods.into_iter().next().unwrap_or_else(|| ClosureMethod {
                         params: Vec::new(),
@@ -198,6 +212,7 @@ impl BytecodeCompiler {
                     });
                     self.push(
                         Instruction::MakeClosure {
+                            self_name: self_slot,
                             params: method.params,
                             rest: method.rest,
                             body: method.body,
@@ -208,6 +223,7 @@ impl BytecodeCompiler {
                 } else {
                     self.push(
                         Instruction::MakeMultiClosure {
+                            self_name: self_slot,
                             methods,
                             captured: captures,
                         },
@@ -588,6 +604,7 @@ impl Vm {
                     }
                 }
                 Instruction::MakeClosure {
+                    self_name,
                     params,
                     rest,
                     body,
@@ -601,45 +618,64 @@ impl Vm {
                     }
                     let body = (*body).clone();
                     let shared_globals = Arc::clone(&self.globals);
+                    let arity = if rest.is_some() {
+                        usize::MAX
+                    } else {
+                        params.len()
+                    };
+                    let self_ref: SelfFnCell = Arc::new(OnceLock::new());
+                    let self_ref_inner = Arc::clone(&self_ref);
+                    let func: NativeFn = Arc::new(move |args: &[Value]| {
+                        if rest.is_none() && args.len() != params.len() {
+                            return Err(format!(
+                                "no matching arity for {} argument(s)",
+                                args.len()
+                            ));
+                        }
+                        if rest.is_some() && args.len() < params.len() {
+                            return Err(format!(
+                                "no matching arity for {} argument(s)",
+                                args.len()
+                            ));
+                        }
+                        let mut vm = Vm::with_shared_globals(Arc::clone(&shared_globals));
+                        let mut frame = captured_locals.clone();
+                        if let Some(slot) = &self_name
+                            && let Some(strong) = self_ref_inner.get().and_then(|w| w.upgrade())
+                        {
+                            frame.insert(
+                                slot.clone(),
+                                Value::Fn(FnValue {
+                                    name: None,
+                                    arity,
+                                    func: strong,
+                                    meta: None,
+                                }),
+                            );
+                        }
+                        for (param, value) in params.iter().zip(args.iter()) {
+                            frame.insert(param.clone(), value.clone());
+                        }
+                        if let Some(rest) = &rest {
+                            frame.insert(rest.clone(), Value::list(args[params.len()..].to_vec()));
+                        }
+                        vm.run_with_locals(&body, frame)
+                            .map_err(|error| error.to_string())
+                    });
+                    let _ = self_ref.set(Arc::downgrade(&func));
                     let closure = FnValue {
                         name: None,
-                        arity: if rest.is_some() {
-                            usize::MAX
-                        } else {
-                            params.len()
-                        },
-                        func: Arc::new(move |args| {
-                            if rest.is_none() && args.len() != params.len() {
-                                return Err(format!(
-                                    "no matching arity for {} argument(s)",
-                                    args.len()
-                                ));
-                            }
-                            if rest.is_some() && args.len() < params.len() {
-                                return Err(format!(
-                                    "no matching arity for {} argument(s)",
-                                    args.len()
-                                ));
-                            }
-                            let mut vm = Vm::with_shared_globals(Arc::clone(&shared_globals));
-                            let mut frame = captured_locals.clone();
-                            for (param, value) in params.iter().zip(args.iter()) {
-                                frame.insert(param.clone(), value.clone());
-                            }
-                            if let Some(rest) = &rest {
-                                frame.insert(
-                                    rest.clone(),
-                                    Value::list(args[params.len()..].to_vec()),
-                                );
-                            }
-                            vm.run_with_locals(&body, frame)
-                                .map_err(|error| error.to_string())
-                        }),
+                        arity,
+                        func,
                         meta: None,
                     };
                     stack.push(Value::Fn(closure));
                 }
-                Instruction::MakeMultiClosure { methods, captured } => {
+                Instruction::MakeMultiClosure {
+                    self_name,
+                    methods,
+                    captured,
+                } => {
                     let mut captured_locals = HashMap::new();
                     for name in captured {
                         if let Some(value) = locals.get(&name).cloned() {
@@ -647,30 +683,47 @@ impl Vm {
                         }
                     }
                     let shared_globals = Arc::clone(&self.globals);
+                    let self_ref: SelfFnCell = Arc::new(OnceLock::new());
+                    let self_ref_inner = Arc::clone(&self_ref);
+                    let func: NativeFn = Arc::new(move |args: &[Value]| {
+                        let Some(method) = select_method(&methods, args.len()) else {
+                            return Err(format!(
+                                "no matching arity for {} argument(s)",
+                                args.len()
+                            ));
+                        };
+                        let mut vm = Vm::with_shared_globals(Arc::clone(&shared_globals));
+                        let mut frame = captured_locals.clone();
+                        if let Some(slot) = &self_name
+                            && let Some(strong) = self_ref_inner.get().and_then(|w| w.upgrade())
+                        {
+                            frame.insert(
+                                slot.clone(),
+                                Value::Fn(FnValue {
+                                    name: None,
+                                    arity: usize::MAX,
+                                    func: strong,
+                                    meta: None,
+                                }),
+                            );
+                        }
+                        for (param, value) in method.params.iter().zip(args.iter()) {
+                            frame.insert(param.clone(), value.clone());
+                        }
+                        if let Some(rest) = &method.rest {
+                            frame.insert(
+                                rest.clone(),
+                                Value::list(args[method.params.len()..].to_vec()),
+                            );
+                        }
+                        vm.run_with_locals(&method.body, frame)
+                            .map_err(|error| error.to_string())
+                    });
+                    let _ = self_ref.set(Arc::downgrade(&func));
                     let closure = FnValue {
                         name: None,
                         arity: usize::MAX,
-                        func: Arc::new(move |args| {
-                            let Some(method) = select_method(&methods, args.len()) else {
-                                return Err(format!(
-                                    "no matching arity for {} argument(s)",
-                                    args.len()
-                                ));
-                            };
-                            let mut vm = Vm::with_shared_globals(Arc::clone(&shared_globals));
-                            let mut frame = captured_locals.clone();
-                            for (param, value) in method.params.iter().zip(args.iter()) {
-                                frame.insert(param.clone(), value.clone());
-                            }
-                            if let Some(rest) = &method.rest {
-                                frame.insert(
-                                    rest.clone(),
-                                    Value::list(args[method.params.len()..].to_vec()),
-                                );
-                            }
-                            vm.run_with_locals(&method.body, frame)
-                                .map_err(|error| error.to_string())
-                        }),
+                        func,
                         meta: None,
                     };
                     stack.push(Value::Fn(closure));
@@ -743,7 +796,11 @@ impl Vm {
     }
 }
 
-fn closure_methods(node: &AstNode, enclosing: &BytecodeCompiler) -> Vec<ClosureMethod> {
+fn closure_methods(
+    node: &AstNode,
+    enclosing: &BytecodeCompiler,
+    self_binding: Option<&(String, String)>,
+) -> Vec<ClosureMethod> {
     let method_params = match node.attrs.get("methods") {
         Some(Value::Vector(vector)) => vector
             .items
@@ -786,6 +843,9 @@ fn closure_methods(node: &AstNode, enclosing: &BytecodeCompiler) -> Vec<ClosureM
                 next_slot: enclosing.next_slot,
                 ..BytecodeCompiler::default()
             };
+            if let Some((name, slot)) = self_binding {
+                compiler.local_slots.insert(name.clone(), slot.clone());
+            }
             let params: Vec<_> = method_params
                 .get(idx)
                 .into_iter()

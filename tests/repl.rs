@@ -916,3 +916,48 @@ fn session_new_bootstraps_core_once_and_propagates_ns_and_detects_cycles() {
         .count();
     assert_eq!(count, 1);
 }
+
+#[test]
+fn semantics_fixes_cover_or_shadowing_self_fn_extend_type_and_nth() {
+    let mut session = Session::default();
+
+    let or_once = eval_value(
+        &mut session,
+        "(def hits 0)
+         (vector (or (def hits (inc hits)) 99) hits)",
+    );
+    assert_eq!(or_once, Value::vector(vec![Value::Int(1), Value::Int(1)]));
+
+    let shadowed = eval_value(&mut session, "(let [when (fn [x] x)] (when 42))");
+    assert_eq!(shadowed, Value::Int(42));
+
+    let self_rec = eval_value(
+        &mut session,
+        "((fn sum-to [n] (if (zero? n) 0 (+ n (sum-to (dec n))))) 5)",
+    );
+    assert_eq!(self_rec, Value::Int(15));
+
+    repl::eval_str(
+        &mut session,
+        "(ns proto.def) (defprotocol Measurable (measure [this]))",
+        AnalysisEnv::default(),
+    )
+    .unwrap();
+    let cross_proto = eval_value(
+        &mut session,
+        "(ns proto.impl (:require [proto.def :refer [Measurable measure]]))
+         (extend-type Vector Measurable (measure [this] (count this)))
+         (measure (vector 1 2 3 4))",
+    );
+    assert_eq!(cross_proto, Value::Int(4));
+
+    for bad_idx in ["-1", "-9223372036854775808", "-4294967295"] {
+        let err = repl::eval_str(
+            &mut session,
+            &format!("(nth (vector 1 2 3) {bad_idx})"),
+            AnalysisEnv::default(),
+        )
+        .unwrap_err();
+        assert!(err.contains("out of bounds"), "{bad_idx}: {err}");
+    }
+}

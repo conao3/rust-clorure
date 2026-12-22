@@ -179,6 +179,8 @@ impl Reader {
                 '{' => self.read_map(),
                 '"' => self.read_string(),
                 ')' | ']' | '}' => Err(self.error_here(format!("unexpected delimiter '{ch}'"))),
+                '@' => Err(self.error_here("deref reader macro '@' is not supported")),
+                '\\' => Err(self.error_here("character literals are not supported")),
                 '#' => self.read_dispatch(in_collection),
                 _ => self.read_atom(),
             }
@@ -344,6 +346,10 @@ impl Reader {
         self.expect_char('#')?;
 
         match self.peek() {
+            Some('{') => Err(self.error_from(start, "set literals '#{' are not supported")),
+            Some('(') => {
+                Err(self.error_from(start, "anonymous fn literals '#(' are not supported"))
+            }
             Some('?') => {
                 self.bump();
                 let splicing = if self.peek() == Some('@') {
@@ -456,14 +462,40 @@ impl Reader {
             "nil" => FormKind::Nil,
             "true" => FormKind::Bool(true),
             "false" => FormKind::Bool(false),
-            _ if token.starts_with(':') => FormKind::Keyword(Keyword::parse(&token)),
+            _ if token.starts_with(':') => {
+                let raw = token.strip_prefix(':').unwrap_or(&token);
+                if raw.is_empty() || raw.starts_with(':') {
+                    return Err(
+                        self.error_from(start, format!("invalid keyword literal '{token}'"))
+                    );
+                }
+                if let Some((ns, name)) = raw.split_once('/')
+                    && (ns.is_empty() || name.is_empty() || (name != "/" && name.contains('/')))
+                {
+                    return Err(
+                        self.error_from(start, format!("invalid keyword literal '{token}'"))
+                    );
+                }
+                FormKind::Keyword(Keyword::parse(&token))
+            }
             _ if is_integer_literal(&token) => {
                 let value = token.parse::<i64>().map_err(|_| {
                     self.error_from(start, format!("invalid integer literal '{token}'"))
                 })?;
                 FormKind::Int(value)
             }
-            _ => FormKind::Symbol(Symbol::parse(&token)),
+            _ if starts_like_number(&token) => {
+                return Err(self.error_from(start, format!("invalid number literal '{token}'")));
+            }
+            _ => {
+                if token != "/"
+                    && let Some((ns, name)) = token.split_once('/')
+                    && (ns.is_empty() || name.is_empty() || (name != "/" && name.contains('/')))
+                {
+                    return Err(self.error_from(start, format!("invalid symbol '{token}'")));
+                }
+                FormKind::Symbol(Symbol::parse(&token))
+            }
         };
 
         Ok(ParsedItem::Form(self.wrap_form(value, start)))
@@ -738,4 +770,9 @@ fn is_delimiter(ch: char) -> bool {
 fn is_integer_literal(token: &str) -> bool {
     let digits = token.strip_prefix(['-', '+']).unwrap_or(token);
     !digits.is_empty() && digits.chars().all(|ch| ch.is_ascii_digit())
+}
+
+fn starts_like_number(token: &str) -> bool {
+    let rest = token.strip_prefix(['-', '+']).unwrap_or(token);
+    rest.starts_with(|ch: char| ch.is_ascii_digit())
 }

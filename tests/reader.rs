@@ -296,3 +296,24 @@ fn deeply_nested_input_returns_depth_error_instead_of_overflowing_stack() {
         "{error}"
     );
 }
+
+#[test]
+fn slash_symbol_is_unqualified_and_invalid_literals_fail() {
+    let slash = Symbol::parse("/");
+    assert_eq!(slash.namespace(), None);
+    assert_eq!(slash.name(), "/");
+
+    let forms = read_all("/ clrs.core//").unwrap();
+    assert_eq!(forms[0].value, FormKind::Symbol(Symbol::new(None, "/")));
+    assert_eq!(
+        forms[1].value,
+        FormKind::Symbol(Symbol::new(Some("clrs.core".to_string()), "/"))
+    );
+
+    for bad in [
+        "#{1 2}", "#(1)", "\\a", "@x", "1.5", "123abc", ":", "::", ":/a", ":a/", "://", "/a", "a/",
+        "//", "a/b/c",
+    ] {
+        assert!(read_all(bad).is_err(), "expected reader error for {bad:?}");
+    }
+}
