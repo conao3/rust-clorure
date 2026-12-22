@@ -21,12 +21,48 @@ pub enum CompatibilityPhase {
     Phase3,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImplementationStatus {
+    Implemented,
+    Partial,
+    Planned,
+}
+
+impl ImplementationStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Implemented => "Implemented",
+            Self::Partial => "Partial",
+            Self::Planned => "Planned",
+        }
+    }
+}
+
+impl std::fmt::Display for ImplementationStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeatureStatus {
     pub area: &'static str,
     pub phase1: bool,
     pub phase2: bool,
     pub phase3: bool,
+}
+
+impl FeatureStatus {
+    pub fn status(&self) -> ImplementationStatus {
+        match self.area {
+            "forms" | "basic-seq" | "special-forms" | "basic-macros" | "metadata" | "protocols"
+            | "multi-arity" => ImplementationStatus::Implemented,
+            "collections" | "exception-handling" | "advanced-macro-helpers" | "aot-export" => {
+                ImplementationStatus::Partial
+            }
+            _ => ImplementationStatus::Planned,
+        }
+    }
 }
 
 pub fn feature_matrix() -> Vec<FeatureStatus> {
@@ -44,6 +80,24 @@ pub fn feature_matrix() -> Vec<FeatureStatus> {
             phase3: true,
         },
         FeatureStatus {
+            area: "collections",
+            phase1: true,
+            phase2: true,
+            phase3: true,
+        },
+        FeatureStatus {
+            area: "special-forms",
+            phase1: true,
+            phase2: true,
+            phase3: true,
+        },
+        FeatureStatus {
+            area: "basic-macros",
+            phase1: true,
+            phase2: true,
+            phase3: true,
+        },
+        FeatureStatus {
             area: "metadata",
             phase1: false,
             phase2: true,
@@ -56,7 +110,25 @@ pub fn feature_matrix() -> Vec<FeatureStatus> {
             phase3: true,
         },
         FeatureStatus {
+            area: "exception-handling",
+            phase1: false,
+            phase2: true,
+            phase3: true,
+        },
+        FeatureStatus {
+            area: "multi-arity",
+            phase1: false,
+            phase2: true,
+            phase3: true,
+        },
+        FeatureStatus {
             area: "multimethod",
+            phase1: false,
+            phase2: false,
+            phase3: true,
+        },
+        FeatureStatus {
+            area: "advanced-macro-helpers",
             phase1: false,
             phase2: false,
             phase3: true,

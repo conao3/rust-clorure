@@ -1,5 +1,5 @@
 use rust_clorure::clorure::core::{
-    CompatibilityPhase, default_call_context, feature_matrix, install_phase1,
+    CompatibilityPhase, ImplementationStatus, default_call_context, feature_matrix, install_phase1,
     is_compat_branch_supported, phase_for,
 };
 use rust_clorure::clorure::forms::Symbol;
@@ -10,12 +10,34 @@ use rust_clorure::clorure::runtime::value::Value;
 #[test]
 fn compatibility_matrix_exposes_phase_progression() {
     let matrix = feature_matrix();
-    assert!(matrix.iter().any(|row| row.area == "forms" && row.phase1));
+    assert_eq!(matrix.len(), 12);
+    assert!(matrix.iter().any(|row| row.area == "forms"
+        && row.phase1
+        && row.status() == ImplementationStatus::Implemented));
     assert_eq!(phase_for("metadata"), Some(CompatibilityPhase::Phase2));
     assert!(is_compat_branch_supported(
         "multimethod",
         CompatibilityPhase::Phase3
     ));
+
+    let compat_doc = include_str!("../docs/compatibility.md");
+    for row in &matrix {
+        let p1 = if row.phase1 { "yes" } else { "no" };
+        let p2 = if row.phase2 { "yes" } else { "no" };
+        let p3 = if row.phase3 { "yes" } else { "no" };
+        let expected_prefix = format!(
+            "| `{}` | {} | {} | {} | {} |",
+            row.area,
+            p1,
+            p2,
+            p3,
+            row.status()
+        );
+        assert!(
+            compat_doc.contains(&expected_prefix),
+            "docs/compatibility.md is out of sync for row: {expected_prefix}"
+        );
+    }
 }
 
 #[test]
