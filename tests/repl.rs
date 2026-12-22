@@ -830,3 +830,89 @@ fn filesystem_loader_rejects_path_traversal_namespaces() {
         "{deep_err}"
     );
 }
+
+#[test]
+fn session_new_bootstraps_core_once_and_propagates_ns_and_detects_cycles() {
+    use rust_clorure::clorure::session::{Loader, VmEvaluator};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingLoader {
+        core_loads: Arc<AtomicUsize>,
+    }
+
+    impl Loader for CountingLoader {
+        fn load_file(&self, _path: &Path) -> Result<String, String> {
+            Err("unsupported".to_string())
+        }
+
+        fn load_ns(&self, ns: &Symbol) -> Result<String, String> {
+            if ns.to_string() == "clrs.core" {
+                self.core_loads.fetch_add(1, Ordering::SeqCst);
+            }
+            if let Some(source) = rust_clorure::clorure::core::embedded_namespace_source(ns) {
+                return Ok(source.to_string());
+            }
+            match ns.to_string().as_str() {
+                "cycle.a" => Ok("(ns cycle.a (:require [cycle.b]))".to_string()),
+                "cycle.b" => Ok("(ns cycle.b (:require [cycle.a]))".to_string()),
+                other => Err(format!("missing namespace {other}")),
+            }
+        }
+    }
+
+    let core_loads = Arc::new(AtomicUsize::new(0));
+    let mut session = Session::new(
+        Arc::new(CountingLoader {
+            core_loads: Arc::clone(&core_loads),
+        }),
+        Arc::new(VmEvaluator),
+    );
+    assert_eq!(core_loads.load(Ordering::SeqCst), 1);
+
+    let ns_eval = repl::eval_str(
+        &mut session,
+        "(ns alpha.core) (def v 10) `v",
+        AnalysisEnv::default(),
+    )
+    .unwrap();
+    assert_eq!(ns_eval.produced_vars, vec![Symbol::parse("alpha.core/v")]);
+    assert_eq!(
+        session.runtime_state.get(&Symbol::parse("alpha.core/v")),
+        Some(&Value::Int(10))
+    );
+    match ns_eval.return_value {
+        Some(Value::Form(form)) => {
+            assert_eq!(
+                form.value,
+                rust_clorure::clorure::forms::FormKind::Symbol(Symbol::parse("alpha.core/v"))
+            );
+        }
+        other => panic!("expected quoted symbol form, got {other:?}"),
+    }
+
+    let cycle_err = session
+        .load_ns(&Symbol::parse("cycle.a"), AnalysisEnv::default())
+        .unwrap_err();
+    assert!(
+        cycle_err.contains("circular namespace require"),
+        "{cycle_err}"
+    );
+
+    repl::eval_str(
+        &mut session,
+        "(ns dup.core) (def x 1) (def x 2) (def x 3)",
+        AnalysisEnv::default(),
+    )
+    .unwrap();
+    let publics = &session
+        .compiler_state
+        .namespace_analysis(&Symbol::parse("dup.core"))
+        .unwrap()
+        .publics;
+    let count = publics
+        .iter()
+        .filter(|sym| **sym == Symbol::parse("dup.core/x"))
+        .count();
+    assert_eq!(count, 1);
+}

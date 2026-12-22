@@ -73,7 +73,8 @@ impl BuiltinRegistry {
     }
 
     pub fn exported_values(&self) -> Vec<(Symbol, Value)> {
-        self.functions
+        let mut values = self
+            .functions
             .iter()
             .map(|(symbol, function)| {
                 (
@@ -102,6 +103,8 @@ impl BuiltinRegistry {
                     }),
                 )
             })
-            .collect()
+            .collect::<Vec<_>>();
+        values.sort_by_key(|(a, _)| a.to_string());
+        values
     }
 }

@@ -103,6 +103,10 @@ impl Reader {
         }
     }
 
+    pub(crate) fn set_current_ns(&mut self, ns: String) {
+        self.options.current_ns = ns;
+    }
+
     pub fn read_form(&mut self) -> ReaderResult<Option<Form>> {
         self.skip_ignored()?;
         if self.eof() {

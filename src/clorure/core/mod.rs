@@ -11,6 +11,8 @@ pub const CORE_MACROS_NS: &str = "clrs.core$macros";
 pub const BOOTSTRAP_NS: &str = "clorure.bootstrap.primitives";
 pub const CORE_SOURCE_PATH: &str = "clrs/core.cljs";
 pub const CORE_MACROS_SOURCE_PATH: &str = "clrs/core.cljc";
+const CORE_SOURCE: &str = include_str!("../../../clrs/core.cljs");
+const CORE_MACROS_SOURCE: &str = include_str!("../../../clrs/core.cljc");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompatibilityPhase {
@@ -129,11 +131,11 @@ pub fn install_into_state(
 }
 
 pub fn core_source() -> String {
-    include_str!("../../../clrs/core.cljs").to_string()
+    CORE_SOURCE.to_string()
 }
 
 pub fn core_macros_source() -> String {
-    include_str!("../../../clrs/core.cljc").to_string()
+    CORE_MACROS_SOURCE.to_string()
 }
 
 pub fn source_map_for(ns: &Symbol) -> Option<String> {
@@ -146,8 +148,8 @@ pub fn source_map_for(ns: &Symbol) -> Option<String> {
 
 pub fn embedded_namespace_source(ns: &Symbol) -> Option<&'static str> {
     match ns.to_string().as_str() {
-        CORE_NS | "clorure.core" => Some(include_str!("../../../clrs/core.cljs")),
-        CORE_MACROS_NS => Some(include_str!("../../../clrs/core.cljc")),
+        CORE_NS | "clorure.core" => Some(CORE_SOURCE),
+        CORE_MACROS_NS => Some(CORE_MACROS_SOURCE),
         _ => None,
     }
 }

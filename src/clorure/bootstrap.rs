@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use crate::clorure::backend::bytecode::Vm;
 use crate::clorure::env::{AnalysisEnv, CompilerState, NamespaceAnalysis};
@@ -14,6 +15,11 @@ pub struct CoreDump {
 }
 
 pub fn dump_core() -> CoreDump {
+    static CORE_DUMP: OnceLock<CoreDump> = OnceLock::new();
+    CORE_DUMP.get_or_init(build_core_dump).clone()
+}
+
+fn build_core_dump() -> CoreDump {
     let mut state = CompilerState::default();
     let mut runtime_state = HashMap::new();
     core::install_bootstrap_primitives(&mut state, &mut runtime_state);
@@ -121,12 +127,13 @@ fn evaluate_bootstrap_source(
 }
 
 fn promote_core_short_names(state: &mut CompilerState, runtime_state: &mut HashMap<Symbol, Value>) {
-    let exported = state
+    let mut exported = state
         .vars
         .iter()
         .filter(|(symbol, _)| symbol.namespace() == Some(core::CORE_NS))
         .map(|(symbol, value)| (Symbol::parse(symbol.name()), value.clone()))
         .collect::<Vec<_>>();
+    exported.sort_by_key(|(a, _)| a.to_string());
 
     for (short, value) in exported {
         state.register_var(short.clone(), value.clone());

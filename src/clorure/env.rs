@@ -61,11 +61,10 @@ impl CompilerState {
     pub fn register_var(&mut self, symbol: Symbol, value: Value) {
         if symbol.is_qualified() {
             let ns = Symbol::parse(symbol.namespace().unwrap_or("user"));
-            self.namespaces
-                .entry(ns)
-                .or_default()
-                .publics
-                .push(symbol.clone());
+            let publics = &mut self.namespaces.entry(ns).or_default().publics;
+            if !publics.contains(&symbol) {
+                publics.push(symbol.clone());
+            }
         }
         self.vars.insert(symbol, value);
     }

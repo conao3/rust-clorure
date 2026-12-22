@@ -1,5 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -9,8 +10,8 @@ use crate::clorure::backend::bytecode::{BytecodeProgram, SharedGlobals, Vm};
 use crate::clorure::bootstrap;
 use crate::clorure::compiler::{BackendTarget, CompiledArtifact, compile};
 use crate::clorure::env::{AnalysisEnv, CompilerState, CompilerWarning};
-use crate::clorure::forms::{Form, Symbol};
-use crate::clorure::reader::{ReaderOptions, read_all_with_options};
+use crate::clorure::forms::{Form, FormKind, Symbol};
+use crate::clorure::reader::{Reader, ReaderOptions};
 use crate::clorure::runtime::builtin::BuiltinRegistry;
 use crate::clorure::runtime::value::{FnValue, Value};
 
@@ -132,50 +133,47 @@ pub struct Session {
     pub builtin_registry: BuiltinRegistry,
     shared_globals: SharedGlobals,
     protocol_impls: Arc<Mutex<HashMap<(Symbol, String), Value>>>,
+    loading_namespaces: HashSet<Symbol>,
     loader: Arc<dyn Loader>,
     evaluator: Arc<dyn Evaluator>,
 }
 
 impl Default for Session {
     fn default() -> Self {
-        let mut builtin_registry = BuiltinRegistry::new();
-        crate::clorure::core::install_phase1(&mut builtin_registry);
+        Self::new(Arc::new(FileSystemLoader::default()), Arc::new(VmEvaluator))
+    }
+}
+
+impl Session {
+    pub fn try_new(loader: Arc<dyn Loader>, evaluator: Arc<dyn Evaluator>) -> Result<Self, String> {
         let compiler_state = bootstrap::empty_state();
         let runtime_state = bootstrap::bootstrap_runtime_state(&compiler_state);
         let mut session = Self {
             shared_globals: Arc::new(Mutex::new(runtime_state.clone())),
             protocol_impls: Arc::new(Mutex::new(HashMap::new())),
+            loading_namespaces: HashSet::new(),
             runtime_state,
             compiler_state,
             source_cache: HashMap::new(),
             bytecode_cache: HashMap::new(),
-            builtin_registry,
-            loader: Arc::new(FileSystemLoader::default()),
-            evaluator: Arc::new(VmEvaluator),
-        };
-        session
-            .load_ns(
-                &Symbol::parse(crate::clorure::core::CORE_NS),
-                AnalysisEnv::default(),
-            )
-            .expect("clrs.core should bootstrap into the default session");
-        session
-            .load_ns(
-                &Symbol::parse(crate::clorure::core::CORE_MACROS_NS),
-                AnalysisEnv::default(),
-            )
-            .expect("clrs.core$macros should bootstrap into the default session");
-        session
-    }
-}
-
-impl Session {
-    pub fn new(loader: Arc<dyn Loader>, evaluator: Arc<dyn Evaluator>) -> Self {
-        Self {
+            builtin_registry: BuiltinRegistry::new(),
             loader,
             evaluator,
-            ..Self::default()
-        }
+        };
+        session.load_ns(
+            &Symbol::parse(crate::clorure::core::CORE_NS),
+            AnalysisEnv::default(),
+        )?;
+        session.load_ns(
+            &Symbol::parse(crate::clorure::core::CORE_MACROS_NS),
+            AnalysisEnv::default(),
+        )?;
+        Ok(session)
+    }
+
+    pub fn new(loader: Arc<dyn Loader>, evaluator: Arc<dyn Evaluator>) -> Self {
+        Self::try_new(loader, evaluator)
+            .expect("clrs.core and clrs.core$macros should bootstrap into the session")
     }
 
     pub fn bind_global(&mut self, symbol: Symbol, value: Value) {
@@ -193,66 +191,96 @@ impl Session {
         source: &str,
         env: AnalysisEnv,
     ) -> Result<AnalysisOutcome, AnalyzerError> {
-        let forms = read_all_with_options(source, reader_options(&env)).map_err(|error| {
-            AnalyzerError::new(
-                error.message,
-                Form::new(crate::clorure::forms::FormKind::Nil, error.meta),
-            )
-        })?;
+        let mut current_env = env;
+        let mut reader = Reader::with_options(source, reader_options(&current_env));
         let mut asts = Vec::new();
         let base_warning_len = self.compiler_state.warnings.len();
-        for form in forms {
-            asts.push(analyze(form, &mut self.compiler_state, env.clone())?);
+        while let Some(form) = reader.read_form().map_err(|error| {
+            AnalyzerError::new(error.message, Form::new(FormKind::Nil, error.meta))
+        })? {
+            let ast = analyze(form, &mut self.compiler_state, current_env.clone())?;
+            if ast.op == AstOp::Ns
+                && let Some(Value::Symbol(ns)) = ast.attrs.get("ns")
+            {
+                current_env = current_env.with_ns(ns.symbol.clone());
+                reader.set_current_ns(current_env.ns.to_string());
+            }
+            asts.push(ast);
         }
         let warnings = self.compiler_state.warnings[base_warning_len..].to_vec();
         Ok(AnalysisOutcome { warnings, asts })
     }
 
     pub fn eval_str(&mut self, source: &str, env: AnalysisEnv) -> Result<EvalOutcome, String> {
-        let forms = read_all_with_options(source, reader_options(&env))
-            .map_err(|error| error.to_string())?;
+        let mut current_env = env;
+        let mut reader = Reader::with_options(source, reader_options(&current_env));
         let mut produced_vars = Vec::new();
         let mut return_value = None;
         let base_warning_len = self.compiler_state.warnings.len();
 
-        for form in forms {
-            let ast = analyze(form, &mut self.compiler_state, env.clone())
+        while let Some(form) = reader.read_form().map_err(|error| error.to_string())? {
+            let ast = analyze(form, &mut self.compiler_state, current_env.clone())
                 .map_err(|error| error.to_string())?;
             let CompiledArtifact::Bytecode(program) = compile(&ast, BackendTarget::Bytecode) else {
                 unreachable!();
             };
             produced_vars.extend(program.produced_vars.clone());
             produced_vars.extend(program.produced_macros.clone());
-            return_value = Some(self.evaluator.eval(&self.shared_globals, &program)?);
+            let evaluated = self.evaluator.eval(&self.shared_globals, &program)?;
+            return_value = Some(evaluated.clone());
             self.apply_special_runtime_effects(&ast)?;
-            self.runtime_state = self.snapshot_globals();
-            if let Some(value) = return_value.clone() {
-                for symbol in &program.produced_vars {
-                    let var_value = self
-                        .runtime_state
-                        .get(symbol)
-                        .cloned()
-                        .unwrap_or_else(|| value.clone());
-                    self.bind_global(symbol.clone(), var_value.clone());
-                    if symbol.namespace() == Some(crate::clorure::core::CORE_NS) {
-                        self.bind_global(Symbol::parse(symbol.name()), var_value);
-                    }
-                }
-                for symbol in &program.produced_macros {
-                    let current = self
-                        .runtime_state
-                        .get(symbol)
-                        .cloned()
-                        .unwrap_or_else(|| value.clone());
-                    let macro_value = match current {
-                        Value::Fn(function) => Value::Macro(function),
-                        Value::Macro(function) => Value::Macro(function),
-                        other => other,
-                    };
-                    self.bind_global(symbol.clone(), macro_value);
+            if ast.op == AstOp::Ns
+                && let Some(Value::Symbol(ns)) = ast.attrs.get("ns")
+            {
+                current_env = current_env.with_ns(ns.symbol.clone());
+                reader.set_current_ns(current_env.ns.to_string());
+            }
+
+            let pending_globals = {
+                let globals = self
+                    .shared_globals
+                    .lock()
+                    .expect("globals mutex should not be poisoned");
+                program
+                    .produced_vars
+                    .iter()
+                    .chain(program.produced_macros.iter())
+                    .map(|symbol| {
+                        (
+                            symbol.clone(),
+                            globals
+                                .get(symbol)
+                                .cloned()
+                                .unwrap_or_else(|| evaluated.clone()),
+                        )
+                    })
+                    .collect::<HashMap<_, _>>()
+            };
+
+            for symbol in &program.produced_vars {
+                let var_value = pending_globals
+                    .get(symbol)
+                    .cloned()
+                    .unwrap_or_else(|| evaluated.clone());
+                self.bind_global(symbol.clone(), var_value.clone());
+                if symbol.namespace() == Some(crate::clorure::core::CORE_NS) {
+                    self.bind_global(Symbol::parse(symbol.name()), var_value);
                 }
             }
-            self.bytecode_cache.insert(cache_key(&env, &ast), program);
+            for symbol in &program.produced_macros {
+                let current = pending_globals
+                    .get(symbol)
+                    .cloned()
+                    .unwrap_or_else(|| evaluated.clone());
+                let macro_value = match current {
+                    Value::Fn(function) => Value::Macro(function),
+                    Value::Macro(function) => Value::Macro(function),
+                    other => other,
+                };
+                self.bind_global(symbol.clone(), macro_value);
+            }
+            self.bytecode_cache
+                .insert(cache_key(&current_env, source, &ast), program);
         }
 
         Ok(EvalOutcome {
@@ -272,43 +300,57 @@ impl Session {
     }
 
     pub fn load_ns(&mut self, ns: &Symbol, env: AnalysisEnv) -> Result<EvalOutcome, String> {
-        let source = self.loader.load_ns(ns)?;
-        self.source_cache.insert(ns.to_string(), source.clone());
-        self.preload_required_namespaces(&source, ns)?;
-        self.eval_str(&source, env.with_ns(ns.clone()))
-    }
-
-    fn snapshot_globals(&self) -> HashMap<Symbol, Value> {
-        self.shared_globals
-            .lock()
-            .expect("globals mutex should not be poisoned")
-            .clone()
+        if !self.loading_namespaces.insert(ns.clone()) {
+            return Err(format!("circular namespace require detected for '{ns}'"));
+        }
+        let result = (|| {
+            let source = self.loader.load_ns(ns)?;
+            self.source_cache.insert(ns.to_string(), source.clone());
+            self.preload_required_namespaces(&source, ns)?;
+            self.eval_str(&source, env.with_ns(ns.clone()))
+        })();
+        self.loading_namespaces.remove(ns);
+        result
     }
 
     fn preload_required_namespaces(&mut self, source: &str, ns: &Symbol) -> Result<(), String> {
-        let forms = crate::clorure::reader::read_all(source).map_err(|error| error.to_string())?;
-        let Some(first) = forms.first() else {
+        let mut reader = Reader::with_options(source, ReaderOptions::default());
+        let Some(first) = reader.read_form().map_err(|error| error.to_string())? else {
             return Ok(());
         };
-        if !matches!(first.value, crate::clorure::forms::FormKind::List(_)) {
+        let is_ns_form = matches!(
+            &first.value,
+            FormKind::List(items)
+                if matches!(
+                    items.first().map(|item| &item.value),
+                    Some(FormKind::Symbol(head)) if !head.is_qualified() && head.name() == "ns"
+                )
+        );
+        if !is_ns_form {
             return Ok(());
         }
-        let _ = analyze(
-            first.clone(),
-            &mut self.compiler_state,
-            AnalysisEnv::default(),
-        )
-        .map_err(|error| error.to_string())?;
+        let _ = analyze(first, &mut self.compiler_state, AnalysisEnv::default())
+            .map_err(|error| error.to_string())?;
         let Some(analysis) = self.compiler_state.namespace_analysis(ns).cloned() else {
             return Ok(());
         };
 
         for required in analysis.requires.into_values() {
+            if required != *ns && self.loading_namespaces.contains(&required) {
+                return Err(format!(
+                    "circular namespace require detected for '{required}'"
+                ));
+            }
             if required != *ns && !self.source_cache.contains_key(&required.to_string()) {
                 let _ = self.load_ns(&required, AnalysisEnv::default())?;
             }
         }
         for required in analysis.require_macros.into_values() {
+            if required != *ns && self.loading_namespaces.contains(&required) {
+                return Err(format!(
+                    "circular namespace require detected for '{required}'"
+                ));
+            }
             if required != *ns && !self.source_cache.contains_key(&required.to_string()) {
                 let _ = self.load_ns(&required, AnalysisEnv::default())?;
             }
@@ -406,8 +448,15 @@ fn reader_options(env: &AnalysisEnv) -> ReaderOptions {
     }
 }
 
-fn cache_key(env: &AnalysisEnv, ast: &AstNode) -> String {
-    format!("{}:{}:{}", env.ns, ast.form.meta.line, ast.form.meta.column)
+fn cache_key(env: &AnalysisEnv, source: &str, ast: &AstNode) -> String {
+    let mut hasher = DefaultHasher::new();
+    source.hash(&mut hasher);
+    let source_hash = hasher.finish();
+    let file = env.file.as_deref().unwrap_or("<eval>");
+    format!(
+        "{file}:{}:{source_hash:016x}:{}:{}",
+        env.ns, ast.form.meta.line, ast.form.meta.column
+    )
 }
 
 fn protocol_type_tag(value: &Value) -> String {
