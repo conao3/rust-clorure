@@ -8,6 +8,8 @@ use crate::clorure::runtime::value::Value;
 pub enum AstOp {
     Constant,
     SymbolRef,
+    Vector,
+    Map,
     Invoke,
     Ns,
     Def,

@@ -2,9 +2,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::clorure::env::CompilerState;
+use crate::clorure::error::ClorureError;
 use crate::clorure::forms::{Form, FormKind, ReaderMeta, Symbol};
-use crate::clorure::runtime::builtin::{BuiltinError, BuiltinFn, BuiltinRegistry, CallContext};
-use crate::clorure::runtime::value::{FnValue, NativeFn, Value};
+use crate::clorure::runtime::builtin::{BuiltinFn, BuiltinRegistry, CallContext};
+use crate::clorure::runtime::value::{FnValue, Value};
 
 pub const CORE_NS: &str = "clrs.core";
 pub const CORE_MACROS_NS: &str = "clrs.core$macros";
@@ -55,11 +56,15 @@ pub struct FeatureStatus {
 impl FeatureStatus {
     pub fn status(&self) -> ImplementationStatus {
         match self.area {
-            "forms" | "basic-seq" | "special-forms" | "basic-macros" | "metadata" | "protocols"
-            | "multi-arity" => ImplementationStatus::Implemented,
-            "collections" | "exception-handling" | "advanced-macro-helpers" | "aot-export" => {
-                ImplementationStatus::Partial
-            }
+            "forms"
+            | "basic-seq"
+            | "special-forms"
+            | "basic-macros"
+            | "metadata"
+            | "protocols"
+            | "multi-arity"
+            | "advanced-macro-helpers" => ImplementationStatus::Implemented,
+            "collections" | "exception-handling" | "aot-export" => ImplementationStatus::Partial,
             _ => ImplementationStatus::Planned,
         }
     }
@@ -142,28 +147,37 @@ pub fn feature_matrix() -> Vec<FeatureStatus> {
     ]
 }
 
+/// Core functions implemented in Rust.
+const CORE_FUNCTIONS: &[&str] = &[
+    "+",
+    "-",
+    "*",
+    "/",
+    "=",
+    "apply",
+    "boolean",
+    "concat",
+    "conj",
+    "count",
+    "empty",
+    "first",
+    "get",
+    "hash-map",
+    "list",
+    "meta",
+    "nil?",
+    "nth",
+    "rest",
+    "seq",
+    "some?",
+    "str",
+    "vector",
+    "with-meta",
+];
+
 pub fn install_phase1(registry: &mut BuiltinRegistry) {
     for namespace in [CORE_NS, "clorure.core"] {
-        for name in [
-            "+",
-            "vector",
-            "list",
-            "count",
-            "first",
-            "rest",
-            "=",
-            "nil?",
-            "conj",
-            "nth",
-            "boolean",
-            "some?",
-            "seq",
-            "empty",
-            "apply",
-            "concat",
-            "meta",
-            "with-meta",
-        ] {
+        for name in CORE_FUNCTIONS {
             register_core_symbol(registry, namespace, name, core_builtin(name));
         }
     }
@@ -268,341 +282,180 @@ fn register_core_symbol(
     registry.register(Symbol::parse(&format!("{namespace}/{name}")), function);
 }
 
+type MacroFn = fn(&[Form]) -> Result<Form, ClorureError>;
+
+const CORE_MACROS: &[(&str, MacroFn)] = &[
+    ("->", |forms| expand_thread("->", forms, false)),
+    ("->>", |forms| expand_thread("->>", forms, true)),
+    ("and", |forms| Ok(expand_and(forms))),
+    ("cond", expand_cond_macro),
+    ("defn", expand_defn),
+    ("if-not", expand_if_not),
+    ("or", |forms| Ok(expand_or(forms))),
+    ("when", expand_when),
+    ("when-let", expand_when_let),
+    ("when-not", expand_when_not),
+];
+
 fn bootstrap_primitives() -> Vec<(Symbol, Value)> {
-    let mut values = Vec::new();
-    for name in [
-        "+",
-        "vector",
-        "list",
-        "count",
-        "first",
-        "rest",
-        "=",
-        "nil?",
-        "conj",
-        "nth",
-        "boolean",
-        "some?",
-        "seq",
-        "empty",
-        "apply",
-        "concat",
-        "meta",
-        "with-meta",
-    ] {
-        let symbol = Symbol::parse(&format!("{BOOTSTRAP_NS}/{name}"));
-        values.push((
-            symbol.clone(),
-            Value::Fn(FnValue {
-                name: Some(symbol),
-                arity: usize::MAX,
-                func: runtime_builtin(name),
-                meta: None,
-            }),
-        ));
-    }
-
-    let when_symbol = Symbol::parse(&format!("{BOOTSTRAP_NS}/when"));
-    values.push((
-        when_symbol.clone(),
-        Value::Macro(FnValue {
-            name: Some(when_symbol),
-            arity: 2,
-            func: Arc::new(|args| match args {
-                [Value::Form(test), Value::Form(body)] => Ok(Value::Form(Box::new(Form::new(
-                    FormKind::List(vec![
-                        Form::symbol(None, "if", test.meta.clone()),
-                        *test.clone(),
-                        *body.clone(),
-                        Form::new(FormKind::Nil, body.meta.clone()),
-                    ]),
-                    test.meta.clone(),
-                )))),
-                _ => Err("when expects two forms".to_string()),
-            }),
-            meta: None,
-        }),
-    ));
-
-    let when_not_symbol = Symbol::parse(&format!("{BOOTSTRAP_NS}/when-not"));
-    values.push((
-        when_not_symbol.clone(),
-        Value::Macro(FnValue {
-            name: Some(when_not_symbol),
-            arity: 2,
-            func: Arc::new(|args| match args {
-                [Value::Form(test), Value::Form(body)] => Ok(Value::Form(Box::new(Form::new(
-                    FormKind::List(vec![
-                        Form::symbol(None, "if", test.meta.clone()),
-                        Form::new(
-                            FormKind::List(vec![
-                                Form::symbol(None, "not", test.meta.clone()),
-                                *test.clone(),
-                            ]),
-                            test.meta.clone(),
-                        ),
-                        *body.clone(),
-                        Form::new(FormKind::Nil, body.meta.clone()),
-                    ]),
-                    test.meta.clone(),
-                )))),
-                _ => Err("when-not expects two forms".to_string()),
-            }),
-            meta: None,
-        }),
-    ));
-
-    let if_not_symbol = Symbol::parse(&format!("{BOOTSTRAP_NS}/if-not"));
-    values.push((
-        if_not_symbol.clone(),
-        Value::Macro(FnValue {
-            name: Some(if_not_symbol),
-            arity: 3,
-            func: Arc::new(|args| match args {
-                [
-                    Value::Form(test),
-                    Value::Form(then_branch),
-                    Value::Form(else_branch),
-                ] => Ok(Value::Form(Box::new(Form::new(
-                    FormKind::List(vec![
-                        Form::symbol(None, "if", test.meta.clone()),
-                        Form::new(
-                            FormKind::List(vec![
-                                Form::symbol(None, "not", test.meta.clone()),
-                                *test.clone(),
-                            ]),
-                            test.meta.clone(),
-                        ),
-                        *then_branch.clone(),
-                        *else_branch.clone(),
-                    ]),
-                    test.meta.clone(),
-                )))),
-                _ => Err("if-not expects three forms".to_string()),
-            }),
-            meta: None,
-        }),
-    ));
-
-    let thread_first_symbol = Symbol::parse(&format!("{BOOTSTRAP_NS}/->"));
-    values.push((
-        thread_first_symbol.clone(),
-        Value::Macro(FnValue {
-            name: Some(thread_first_symbol),
-            arity: usize::MAX,
-            func: Arc::new(|args| {
-                let Some((first, rest)) = args.split_first() else {
-                    return Err("-> expects at least one form".to_string());
-                };
-                let mut current = expect_macro_form(first)?;
-                for step in rest {
-                    let step_form = expect_macro_form(step)?;
-                    current = match step_form.value {
-                        FormKind::Symbol(symbol) => Form::new(
-                            FormKind::List(vec![
-                                Form::new(FormKind::Symbol(symbol), step_form.meta.clone()),
-                                current,
-                            ]),
-                            step_form.meta.clone(),
-                        ),
-                        FormKind::List(mut items) => {
-                            if items.is_empty() {
-                                return Err("-> steps cannot be empty lists".to_string());
-                            }
-                            let mut threaded = Vec::with_capacity(items.len() + 1);
-                            threaded.push(items.remove(0));
-                            threaded.push(current);
-                            threaded.extend(items);
-                            Form::new(FormKind::List(threaded), step_form.meta.clone())
-                        }
-                        _ => return Err("-> steps must be symbols or lists".to_string()),
-                    };
-                }
-                Ok(Value::Form(Box::new(current)))
-            }),
-            meta: None,
-        }),
-    ));
-
-    let thread_last_symbol = Symbol::parse(&format!("{BOOTSTRAP_NS}/->>"));
-    values.push((
-        thread_last_symbol.clone(),
-        Value::Macro(FnValue {
-            name: Some(thread_last_symbol),
-            arity: usize::MAX,
-            func: Arc::new(|args| {
-                let Some((first, rest)) = args.split_first() else {
-                    return Err("->> expects at least one form".to_string());
-                };
-                let mut current = expect_macro_form(first)?;
-                for step in rest {
-                    let step_form = expect_macro_form(step)?;
-                    current = match step_form.value {
-                        FormKind::Symbol(symbol) => Form::new(
-                            FormKind::List(vec![
-                                Form::new(FormKind::Symbol(symbol), step_form.meta.clone()),
-                                current,
-                            ]),
-                            step_form.meta.clone(),
-                        ),
-                        FormKind::List(mut items) => {
-                            if items.is_empty() {
-                                return Err("->> steps cannot be empty lists".to_string());
-                            }
-                            let mut threaded = Vec::with_capacity(items.len() + 1);
-                            threaded.push(items.remove(0));
-                            threaded.extend(items);
-                            threaded.push(current);
-                            Form::new(FormKind::List(threaded), step_form.meta.clone())
-                        }
-                        _ => return Err("->> steps must be symbols or lists".to_string()),
-                    };
-                }
-                Ok(Value::Form(Box::new(current)))
-            }),
-            meta: None,
-        }),
-    ));
-
-    let and_symbol = Symbol::parse(&format!("{BOOTSTRAP_NS}/and"));
-    values.push((
-        and_symbol.clone(),
-        Value::Macro(FnValue {
-            name: Some(and_symbol),
-            arity: usize::MAX,
-            func: Arc::new(|args| {
-                let forms = args
-                    .iter()
-                    .map(expect_macro_form)
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(Value::Form(Box::new(expand_and(&forms))))
-            }),
-            meta: None,
-        }),
-    ));
-
-    let or_symbol = Symbol::parse(&format!("{BOOTSTRAP_NS}/or"));
-    values.push((
-        or_symbol.clone(),
-        Value::Macro(FnValue {
-            name: Some(or_symbol),
-            arity: usize::MAX,
-            func: Arc::new(|args| {
-                let forms = args
-                    .iter()
-                    .map(expect_macro_form)
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(Value::Form(Box::new(expand_or(&forms))))
-            }),
-            meta: None,
-        }),
-    ));
-
-    let cond_symbol = Symbol::parse(&format!("{BOOTSTRAP_NS}/cond"));
-    values.push((
-        cond_symbol.clone(),
-        Value::Macro(FnValue {
-            name: Some(cond_symbol),
-            arity: usize::MAX,
-            func: Arc::new(|args| {
-                let clauses = args
-                    .iter()
-                    .map(expect_macro_form)
-                    .collect::<Result<Vec<_>, _>>()?;
-                if clauses.len() % 2 != 0 {
-                    return Err("cond expects an even number of forms".to_string());
-                }
-                Ok(Value::Form(Box::new(expand_cond(&clauses))))
-            }),
-            meta: None,
-        }),
-    ));
-
-    let when_let_symbol = Symbol::parse(&format!("{BOOTSTRAP_NS}/when-let"));
-    values.push((
-        when_let_symbol.clone(),
-        Value::Macro(FnValue {
-            name: Some(when_let_symbol),
-            arity: 2,
-            func: Arc::new(|args| match args {
-                [Value::Form(binding_form), Value::Form(body)] => {
-                    let FormKind::Vector(bindings) = &binding_form.value else {
-                        return Err("when-let expects a binding vector".to_string());
-                    };
-                    if bindings.len() != 2 {
-                        return Err("when-let expects exactly one binding pair".to_string());
-                    }
-                    let test_symbol = bindings[0].clone();
-                    let init_expr = bindings[1].clone();
-                    Ok(Value::Form(Box::new(Form::new(
-                        FormKind::List(vec![
-                            Form::symbol(None, "let", binding_form.meta.clone()),
-                            binding_form.as_ref().clone(),
-                            Form::new(
-                                FormKind::List(vec![
-                                    Form::symbol(None, "if", body.meta.clone()),
-                                    test_symbol,
-                                    *body.clone(),
-                                    Form::new(FormKind::Nil, body.meta.clone()),
-                                ]),
-                                body.meta.clone(),
-                            ),
-                        ]),
-                        init_expr.meta.clone(),
-                    ))))
-                }
-                _ => Err("when-let expects a binding vector and a body".to_string()),
-            }),
-            meta: None,
-        }),
-    ));
-
-    let defn_symbol = Symbol::parse(&format!("{BOOTSTRAP_NS}/defn"));
-    values.push((
-        defn_symbol.clone(),
-        Value::Macro(FnValue {
-            name: Some(defn_symbol),
-            arity: usize::MAX,
-            func: Arc::new(|args| {
-                let Some((name_value, fn_tail)) = args.split_first() else {
-                    return Err("defn expects a symbol and a function body".to_string());
-                };
-                let name_form = expect_macro_form(name_value)?;
-                let FormKind::Symbol(_) = name_form.value else {
-                    return Err("defn expects a symbol name".to_string());
-                };
-                if fn_tail.is_empty() {
-                    return Err("defn expects at least one function body form".to_string());
-                }
-
-                let mut fn_items = vec![Form::symbol(None, "fn", name_form.meta.clone())];
-                fn_items.extend(
-                    fn_tail
-                        .iter()
-                        .map(expect_macro_form)
-                        .collect::<Result<Vec<_>, _>>()?,
-                );
-
-                Ok(Value::Form(Box::new(Form::new(
-                    FormKind::List(vec![
-                        Form::symbol(None, "def", name_form.meta.clone()),
-                        name_form.clone(),
-                        Form::new(FormKind::List(fn_items), name_form.meta.clone()),
-                    ]),
-                    name_form.meta.clone(),
-                ))))
-            }),
-            meta: None,
-        }),
-    ));
-
-    values
+    let functions = CORE_FUNCTIONS.iter().map(|name| {
+        let symbol = Symbol::new(Some(BOOTSTRAP_NS.to_string()), *name);
+        let builtin = core_builtin(name);
+        let context = CallContext::default();
+        let function = FnValue::native(Some(symbol.clone()), usize::MAX, move |args| {
+            builtin(args, &context)
+        });
+        (symbol, Value::Fn(function))
+    });
+    let macros = CORE_MACROS.iter().map(|(name, expand)| {
+        let symbol = Symbol::new(Some(BOOTSTRAP_NS.to_string()), *name);
+        let function = FnValue::native(Some(symbol.clone()), usize::MAX, move |args| {
+            let forms = args
+                .iter()
+                .map(expect_macro_form)
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Value::Form(Box::new(expand(&forms)?)))
+        });
+        (symbol, Value::Macro(function))
+    });
+    functions.chain(macros).collect()
 }
 
-fn expect_macro_form(value: &Value) -> Result<Form, String> {
+fn list_form(items: Vec<Form>, meta: &ReaderMeta) -> Form {
+    Form::new(FormKind::List(items), meta.clone())
+}
+
+fn special_form(name: &str, args: impl IntoIterator<Item = Form>, meta: &ReaderMeta) -> Form {
+    let head = Form::symbol(None, name, meta.clone());
+    list_form(std::iter::once(head).chain(args).collect(), meta)
+}
+
+fn nil_form(meta: &ReaderMeta) -> Form {
+    Form::new(FormKind::Nil, meta.clone())
+}
+
+fn expand_when(forms: &[Form]) -> Result<Form, ClorureError> {
+    let [test, body @ ..] = forms else {
+        return Err(ClorureError::runtime("when expects a test"));
+    };
+    let meta = &test.meta;
+    let body = special_form("do", body.iter().cloned(), meta);
+    Ok(special_form(
+        "if",
+        [test.clone(), body, nil_form(meta)],
+        meta,
+    ))
+}
+
+fn expand_when_not(forms: &[Form]) -> Result<Form, ClorureError> {
+    let [test, body @ ..] = forms else {
+        return Err(ClorureError::runtime("when-not expects a test"));
+    };
+    let meta = &test.meta;
+    let body = special_form("do", body.iter().cloned(), meta);
+    Ok(special_form(
+        "if",
+        [test.clone(), nil_form(meta), body],
+        meta,
+    ))
+}
+
+fn expand_if_not(forms: &[Form]) -> Result<Form, ClorureError> {
+    let (test, then_branch, else_branch) = match forms {
+        [test, then_branch] => (test, then_branch, nil_form(&then_branch.meta)),
+        [test, then_branch, else_branch] => (test, then_branch, else_branch.clone()),
+        _ => {
+            return Err(ClorureError::runtime(
+                "if-not expects a test, a then branch, and an optional else branch",
+            ));
+        }
+    };
+    Ok(special_form(
+        "if",
+        [test.clone(), else_branch, then_branch.clone()],
+        &test.meta,
+    ))
+}
+
+fn expand_when_let(forms: &[Form]) -> Result<Form, ClorureError> {
+    let [binding_form, body @ ..] = forms else {
+        return Err(ClorureError::runtime("when-let expects a binding vector"));
+    };
+    let FormKind::Vector(bindings) = &binding_form.value else {
+        return Err(ClorureError::runtime("when-let expects a binding vector"));
+    };
+    let [name, _init] = bindings.as_slice() else {
+        return Err(ClorureError::runtime(
+            "when-let expects exactly one binding pair",
+        ));
+    };
+    let meta = &binding_form.meta;
+    let body = special_form("do", body.iter().cloned(), meta);
+    let guarded = special_form("if", [name.clone(), body, nil_form(meta)], meta);
+    Ok(special_form("let", [binding_form.clone(), guarded], meta))
+}
+
+fn expand_cond_macro(forms: &[Form]) -> Result<Form, ClorureError> {
+    if !forms.len().is_multiple_of(2) {
+        return Err(ClorureError::runtime(
+            "cond expects an even number of forms",
+        ));
+    }
+    Ok(expand_cond(forms))
+}
+
+fn expand_defn(forms: &[Form]) -> Result<Form, ClorureError> {
+    let [name, fn_tail @ ..] = forms else {
+        return Err(ClorureError::runtime(
+            "defn expects a symbol and a function body",
+        ));
+    };
+    if !matches!(name.value, FormKind::Symbol(_)) {
+        return Err(ClorureError::runtime("defn expects a symbol name"));
+    }
+    if fn_tail.is_empty() {
+        return Err(ClorureError::runtime(
+            "defn expects at least one function body form",
+        ));
+    }
+    let function = special_form("fn", fn_tail.iter().cloned(), &name.meta);
+    Ok(special_form("def", [name.clone(), function], &name.meta))
+}
+
+fn expand_thread(name: &str, forms: &[Form], last: bool) -> Result<Form, ClorureError> {
+    let [first, steps @ ..] = forms else {
+        return Err(ClorureError::runtime(format!(
+            "{name} expects at least one form"
+        )));
+    };
+    steps.iter().try_fold(first.clone(), |current, step| {
+        let items = match &step.value {
+            FormKind::Symbol(_) | FormKind::Keyword(_) => vec![step.clone(), current],
+            FormKind::List(items) if items.is_empty() => {
+                return Err(ClorureError::runtime(format!(
+                    "{name} steps cannot be empty lists"
+                )));
+            }
+            FormKind::List(items) => {
+                let mut items = items.clone();
+                let position = if last { items.len() } else { 1 };
+                items.insert(position, current);
+                items
+            }
+            _ => {
+                return Err(ClorureError::runtime(format!(
+                    "{name} steps must be symbols, keywords, or lists"
+                )));
+            }
+        };
+        Ok(list_form(items, &step.meta))
+    })
+}
+
+fn expect_macro_form(value: &Value) -> Result<Form, ClorureError> {
     match value {
         Value::Form(form) => Ok((**form).clone()),
-        _ => Err("macro expects reader forms".to_string()),
+        _ => Err(ClorureError::runtime("macro expects reader forms")),
     }
 }
 
@@ -681,201 +534,316 @@ fn expand_cond(clauses: &[Form]) -> Form {
     }
 }
 
-fn core_builtin(name: &str) -> BuiltinFn {
-    match name {
-        "+" => Arc::new(|args, _| match args {
-            [Value::Int(a), Value::Int(b)] => a
-                .checked_add(*b)
-                .map(Value::Int)
-                .ok_or_else(|| BuiltinError::new("integer overflow in +")),
-            _ => Err(BuiltinError::new("+ expects two integers")),
-        }),
-        "vector" => Arc::new(|args, _| Ok(Value::vector(args.to_vec()))),
-        "list" => Arc::new(|args, _| Ok(Value::list(args.to_vec()))),
-        "count" => Arc::new(|args, _| {
-            let len = match args {
-                [Value::List(list)] => list.items.len(),
-                [Value::Vector(vector)] => vector.items.len(),
-                [Value::Map(map)] => map.entries.len(),
-                [Value::Set(set)] => set.entries.len(),
-                _ => return Err(BuiltinError::new("count expects one collection")),
+/// Folds integers with a checked operation and reports overflow under the operator's name.
+fn fold_ints(
+    name: &str,
+    initial: i64,
+    args: &[Value],
+    operation: impl Fn(i64, i64) -> Option<i64>,
+) -> Result<Value, ClorureError> {
+    args.iter()
+        .try_fold(initial, |acc, arg| {
+            let Value::Int(value) = arg else {
+                return Err(ClorureError::runtime(format!(
+                    "{name} expects integers, got {arg}"
+                )));
             };
-            i64::try_from(len)
-                .map(Value::Int)
-                .map_err(|_| BuiltinError::new("count overflow"))
-        }),
-        "first" => Arc::new(|args, _| match args {
-            [Value::List(list)] => Ok(list.items.first().cloned().unwrap_or(Value::Nil)),
-            [Value::Vector(vector)] => Ok(vector.items.first().cloned().unwrap_or(Value::Nil)),
-            _ => Err(BuiltinError::new("first expects a seqable collection")),
-        }),
-        "rest" => Arc::new(|args, _| match args {
-            [Value::List(list)] => Ok(Value::list(list.items.iter().skip(1).cloned().collect())),
-            [Value::Vector(vector)] => Ok(Value::vector(
-                vector.items.iter().skip(1).cloned().collect(),
-            )),
-            _ => Err(BuiltinError::new("rest expects a seqable collection")),
-        }),
-        "=" => Arc::new(|args, _| match args {
-            [left, right] => Ok(Value::Bool(left == right)),
-            _ => Err(BuiltinError::new("= expects two values")),
-        }),
-        "nil?" => Arc::new(|args, _| match args {
-            [Value::Nil] => Ok(Value::Bool(true)),
-            [_] => Ok(Value::Bool(false)),
-            _ => Err(BuiltinError::new("nil? expects one value")),
-        }),
-        "conj" => Arc::new(|args, _| match args {
-            [Value::Vector(vector), value] => {
-                let mut items = (*vector.items).clone();
-                items.push(value.clone());
-                Ok(Value::vector(items))
-            }
-            [Value::List(list), value] => {
-                let mut items = vec![value.clone()];
-                items.extend(list.items.iter().cloned());
-                Ok(Value::list(items))
-            }
-            _ => Err(BuiltinError::new("conj expects a list/vector and a value")),
-        }),
-        "nth" => Arc::new(|args, _| match args {
-            [Value::Vector(vector), Value::Int(index)] => {
-                let idx = usize::try_from(*index)
-                    .map_err(|_| BuiltinError::new("nth index out of bounds"))?;
-                vector
-                    .items
-                    .get(idx)
-                    .cloned()
-                    .ok_or_else(|| BuiltinError::new("nth index out of bounds"))
-            }
-            [Value::List(list), Value::Int(index)] => {
-                let idx = usize::try_from(*index)
-                    .map_err(|_| BuiltinError::new("nth index out of bounds"))?;
-                list.items
-                    .get(idx)
-                    .cloned()
-                    .ok_or_else(|| BuiltinError::new("nth index out of bounds"))
-            }
-            _ => Err(BuiltinError::new("nth expects a list/vector and an index")),
-        }),
-        "boolean" => Arc::new(|args, _| match args {
-            [Value::Nil] => Ok(Value::Bool(false)),
-            [Value::Bool(false)] => Ok(Value::Bool(false)),
-            [_] => Ok(Value::Bool(true)),
-            _ => Err(BuiltinError::new("boolean expects one value")),
-        }),
-        "some?" => Arc::new(|args, _| match args {
-            [Value::Nil] => Ok(Value::Bool(false)),
-            [_] => Ok(Value::Bool(true)),
-            _ => Err(BuiltinError::new("some? expects one value")),
-        }),
-        "seq" => Arc::new(|args, _| match args {
-            [Value::Nil] => Ok(Value::Nil),
-            [Value::List(list)] if list.items.is_empty() => Ok(Value::Nil),
-            [Value::List(list)] => Ok(Value::list((*list.items).clone())),
-            [Value::Vector(vector)] if vector.items.is_empty() => Ok(Value::Nil),
-            [Value::Vector(vector)] => Ok(Value::list((*vector.items).clone())),
-            _ => Err(BuiltinError::new("seq expects nil, a list, or a vector")),
-        }),
-        "empty" => Arc::new(|args, _| match args {
-            [Value::Nil] => Ok(Value::Nil),
-            [Value::List(_)] => Ok(Value::list(Vec::new())),
-            [Value::Vector(_)] => Ok(Value::vector(Vec::new())),
-            [Value::Map(_)] => Ok(Value::map(Vec::new())),
-            [Value::Set(_)] => Ok(Value::set(Vec::new())),
-            _ => Err(BuiltinError::new(
-                "empty expects nil or a persistent collection",
-            )),
-        }),
-        "apply" => Arc::new(|args, _| {
-            let Some((function, rest)) = args.split_first() else {
-                return Err(BuiltinError::new("apply expects a function and arguments"));
-            };
-            let Some((last, leading)) = rest.split_last() else {
-                return Err(BuiltinError::new("apply expects a final sequence argument"));
-            };
-            let mut expanded = leading.to_vec();
-            match last {
-                Value::List(list) => expanded.extend(list.items.iter().cloned()),
-                Value::Vector(vector) => expanded.extend(vector.items.iter().cloned()),
-                Value::Nil => {}
-                _ => {
-                    return Err(BuiltinError::new(
-                        "apply expects the final argument to be nil, a list, or a vector",
-                    ));
-                }
-            }
-            function.invoke(&expanded).map_err(BuiltinError::new)
-        }),
-        "concat" => Arc::new(|args, _| {
-            let mut items = Vec::new();
-            for arg in args {
-                match arg {
-                    Value::Nil => {}
-                    Value::List(list) => items.extend(list.items.iter().cloned()),
-                    Value::Vector(vector) => items.extend(vector.items.iter().cloned()),
-                    _ => {
-                        return Err(BuiltinError::new("concat expects nil, lists, or vectors"));
-                    }
-                }
-            }
+            operation(acc, *value)
+                .ok_or_else(|| ClorureError::runtime(format!("integer overflow in {name}")))
+        })
+        .map(Value::Int)
+}
+
+fn divide(args: &[Value]) -> Result<Value, ClorureError> {
+    let (dividend, divisors) = match args {
+        [] => return Err(ClorureError::runtime("/ expects at least one integer")),
+        [_] => (Value::Int(1), args),
+        [first, rest @ ..] => (first.clone(), rest),
+    };
+    divisors.iter().try_fold(dividend, |acc, divisor| {
+        let (Value::Int(left), Value::Int(right)) = (&acc, divisor) else {
+            return Err(ClorureError::runtime(format!(
+                "/ expects integers, got {acc} and {divisor}"
+            )));
+        };
+        if *right == 0 {
+            return Err(ClorureError::runtime("divide by zero"));
+        }
+        let quotient = left
+            .checked_div(*right)
+            .ok_or_else(|| ClorureError::runtime("integer overflow in /"))?;
+        if left.wrapping_rem(*right) != 0 {
+            return Err(ClorureError::runtime(format!(
+                "/ cannot represent the ratio {left}/{right}"
+            )));
+        }
+        Ok(Value::Int(quotient))
+    })
+}
+
+fn seq_items(name: &str, value: &Value) -> Result<Vec<Value>, ClorureError> {
+    value
+        .seq_items()
+        .ok_or_else(|| ClorureError::runtime(format!("{name} expects a sequence, got {value}")))
+}
+
+fn count(value: &Value) -> Result<Value, ClorureError> {
+    let len = match value.opened().as_ref() {
+        Value::Nil => 0,
+        Value::List(list) => list.items.len(),
+        Value::Vector(vector) => vector.items.len(),
+        Value::Map(map) => map.entries().len(),
+        Value::Set(set) => set.entries().len(),
+        Value::String(value) => value.chars().count(),
+        other => {
+            return Err(ClorureError::runtime(format!(
+                "count expects a collection, got {other}"
+            )));
+        }
+    };
+    i64::try_from(len)
+        .map(Value::Int)
+        .map_err(|_| ClorureError::runtime("count overflow"))
+}
+
+fn first(value: &Value) -> Result<Value, ClorureError> {
+    Ok(match value.opened().as_ref() {
+        Value::List(list) => list.items.first().cloned(),
+        Value::Vector(vector) => vector.items.first().cloned(),
+        other => seq_items("first", other)?.into_iter().next(),
+    }
+    .unwrap_or(Value::Nil))
+}
+
+fn nth(collection: &Value, index: i64) -> Result<Value, ClorureError> {
+    let opened = collection.opened();
+    let items = match opened.as_ref() {
+        Value::List(list) => &list.items,
+        Value::Vector(vector) => &vector.items,
+        _ => {
+            return Err(ClorureError::runtime(
+                "nth expects a list or vector and an index",
+            ));
+        }
+    };
+    usize::try_from(index)
+        .ok()
+        .and_then(|index| items.get(index))
+        .cloned()
+        .ok_or_else(|| ClorureError::runtime("nth index out of bounds"))
+}
+
+fn conj(collection: &Value, values: &[Value]) -> Result<Value, ClorureError> {
+    match collection.opened().as_ref() {
+        Value::Vector(vector) => {
+            let mut items = vector.items.as_ref().clone();
+            items.extend_from_slice(values);
+            Ok(Value::vector(items))
+        }
+        list @ (Value::Nil | Value::List(_)) => {
+            let mut items: Vec<Value> = values.iter().rev().cloned().collect();
+            items.extend(seq_items("conj", list)?);
             Ok(Value::list(items))
-        }),
-        "meta" => Arc::new(|args, _| match args {
-            [value] => Ok(value
-                .meta()
-                .map(|meta| {
-                    Value::map(
-                        meta.iter()
-                            .map(|(key, value)| (Value::Keyword(key.clone()), value.clone()))
-                            .collect(),
-                    )
-                })
-                .unwrap_or(Value::Nil)),
-            _ => Err(BuiltinError::new("meta expects one value")),
-        }),
-        "with-meta" => Arc::new(|args, _| match args {
-            [value, Value::Map(map)] => {
-                let mut metadata = std::collections::BTreeMap::new();
-                for (key, value) in map.entries.iter() {
-                    let Value::Keyword(keyword) = key else {
-                        return Err(BuiltinError::new(
-                            "with-meta metadata keys must be keywords",
-                        ));
-                    };
-                    metadata.insert(keyword.clone(), value.clone());
-                }
-
-                let supports_meta = matches!(
-                    value,
-                    Value::Symbol(_)
-                        | Value::List(_)
-                        | Value::Vector(_)
-                        | Value::Map(_)
-                        | Value::Set(_)
-                        | Value::Fn(_)
-                        | Value::Macro(_)
-                );
-                if !supports_meta {
-                    return Err(BuiltinError::new(
-                        "with-meta expects a symbol, collection, or function value",
-                    ));
-                }
-
-                Ok(value.clone().with_meta(metadata))
-            }
-            [_, _] => Err(BuiltinError::new(
-                "with-meta expects a metadata map as the second argument",
-            )),
-            _ => Err(BuiltinError::new(
-                "with-meta expects a value and a metadata map",
-            )),
-        }),
-        _ => Arc::new(|_, _| Err(BuiltinError::new("unknown core builtin"))),
+        }
+        _ => Err(ClorureError::runtime(
+            "conj expects nil, a list, or a vector",
+        )),
     }
 }
 
-fn runtime_builtin(name: &str) -> NativeFn {
-    let builtin = core_builtin(name);
-    Arc::new(move |args| builtin(args, &CallContext::default()).map_err(|error| error.message))
+fn hash_map(args: &[Value]) -> Result<Value, ClorureError> {
+    let (pairs, remainder) = args.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return Err(ClorureError::runtime(
+            "hash-map expects an even number of arguments",
+        ));
+    }
+    Value::map(
+        pairs
+            .iter()
+            .map(|[key, value]| (key.clone(), value.clone()))
+            .collect(),
+    )
+}
+
+fn with_meta(value: &Value, metadata: &Value) -> Result<Value, ClorureError> {
+    let Value::Map(map) = metadata else {
+        return Err(ClorureError::runtime(
+            "with-meta expects a metadata map as the second argument",
+        ));
+    };
+    let metadata = map
+        .entries()
+        .iter()
+        .map(|(key, value)| match key {
+            Value::Keyword(keyword) => Ok((keyword.clone(), value.clone())),
+            _ => Err(ClorureError::runtime(
+                "with-meta metadata keys must be keywords",
+            )),
+        })
+        .collect::<Result<_, _>>()?;
+    let value = value.opened().into_owned();
+    if !matches!(
+        value,
+        Value::Symbol(_)
+            | Value::List(_)
+            | Value::Vector(_)
+            | Value::Map(_)
+            | Value::Set(_)
+            | Value::Fn(_)
+            | Value::Macro(_)
+    ) {
+        return Err(ClorureError::runtime(
+            "with-meta expects a symbol, collection, or function value",
+        ));
+    }
+    Ok(value.with_meta(metadata))
+}
+
+fn core_builtin(name: &str) -> BuiltinFn {
+    let arity_error = |usage: &str| {
+        let message = format!("{name} expects {usage}");
+        move || ClorureError::runtime(message.clone())
+    };
+    let one = arity_error("one value");
+    match name {
+        "+" => Arc::new(|args, _| fold_ints("+", 0, args, i64::checked_add)),
+        "*" => Arc::new(|args, _| fold_ints("*", 1, args, i64::checked_mul)),
+        "-" => Arc::new(|args, _| match args {
+            [] => Err(ClorureError::runtime("- expects at least one integer")),
+            [Value::Int(first), rest @ ..] if !rest.is_empty() => {
+                fold_ints("-", *first, rest, i64::checked_sub)
+            }
+            _ => fold_ints("-", 0, args, i64::checked_sub),
+        }),
+        "/" => Arc::new(|args, _| divide(args)),
+        "=" => Arc::new(|args, _| match args {
+            [] => Err(ClorureError::runtime("= expects at least one value")),
+            [first, rest @ ..] => Ok(Value::Bool(rest.iter().all(|value| value == first))),
+        }),
+        "vector" => Arc::new(|args, _| Ok(Value::vector(args.to_vec()))),
+        "list" => Arc::new(|args, _| Ok(Value::list(args.to_vec()))),
+        "hash-map" => Arc::new(|args, _| hash_map(args)),
+        "str" => Arc::new(|args, _| {
+            Ok(Value::String(
+                args.iter()
+                    .map(|value| match value {
+                        Value::Nil => String::new(),
+                        Value::String(value) => value.clone(),
+                        other => other.to_string(),
+                    })
+                    .collect(),
+            ))
+        }),
+        "get" => {
+            let usage = arity_error("a collection, a key, and an optional default");
+            Arc::new(move |args, _| match args {
+                [collection, key] => Ok(collection.get(key).unwrap_or(Value::Nil)),
+                [collection, key, default] => {
+                    Ok(collection.get(key).unwrap_or_else(|| default.clone()))
+                }
+                _ => Err(usage()),
+            })
+        }
+        "count" => Arc::new(move |args, _| match args {
+            [value] => count(value),
+            _ => Err(one()),
+        }),
+        "first" => Arc::new(move |args, _| match args {
+            [value] => first(value),
+            _ => Err(one()),
+        }),
+        "rest" => Arc::new(move |args, _| match args {
+            [value] => Ok(Value::list(
+                seq_items("rest", value)?.into_iter().skip(1).collect(),
+            )),
+            _ => Err(one()),
+        }),
+        "seq" => Arc::new(move |args, _| match args {
+            [value] => {
+                let items = seq_items("seq", value)?;
+                Ok(if items.is_empty() {
+                    Value::Nil
+                } else {
+                    Value::list(items)
+                })
+            }
+            _ => Err(one()),
+        }),
+        "nil?" => Arc::new(move |args, _| match args {
+            [value] => Ok(Value::Bool(matches!(value, Value::Nil))),
+            _ => Err(one()),
+        }),
+        "some?" => Arc::new(move |args, _| match args {
+            [value] => Ok(Value::Bool(!matches!(value, Value::Nil))),
+            _ => Err(one()),
+        }),
+        "boolean" => Arc::new(move |args, _| match args {
+            [value] => Ok(Value::Bool(value.is_truthy())),
+            _ => Err(one()),
+        }),
+        "conj" => {
+            let usage = arity_error("a collection and values");
+            Arc::new(move |args, _| match args {
+                [collection, values @ ..] => conj(collection, values),
+                [] => Err(usage()),
+            })
+        }
+        "nth" => {
+            let usage = arity_error("a list or vector and an index");
+            Arc::new(move |args, _| match args {
+                [collection, Value::Int(index)] => nth(collection, *index),
+                _ => Err(usage()),
+            })
+        }
+        "empty" => Arc::new(move |args, _| match args {
+            [value] => Ok(match value.opened().as_ref() {
+                Value::List(_) => Value::list(Vec::new()),
+                Value::Vector(_) => Value::vector(Vec::new()),
+                Value::Map(_) => Value::map(Vec::new())?,
+                Value::Set(_) => Value::set(Vec::new())?,
+                _ => Value::Nil,
+            }),
+            _ => Err(one()),
+        }),
+        "apply" => {
+            let usage = arity_error("a function and a final sequence argument");
+            Arc::new(move |args, _| {
+                let [function, leading @ .., last] = args else {
+                    return Err(usage());
+                };
+                let mut expanded = leading.to_vec();
+                expanded.extend(seq_items("apply", last)?);
+                function.invoke(&expanded)
+            })
+        }
+        "concat" => Arc::new(|args, _| {
+            let mut items = Vec::new();
+            for arg in args {
+                items.extend(seq_items("concat", arg)?);
+            }
+            Ok(Value::list(items))
+        }),
+        "meta" => Arc::new(move |args, _| match args {
+            [value] => value.meta().map_or(Ok(Value::Nil), |meta| {
+                Value::map(
+                    meta.iter()
+                        .map(|(key, value)| (Value::Keyword(key.clone()), value.clone()))
+                        .collect(),
+                )
+            }),
+            _ => Err(one()),
+        }),
+        "with-meta" => {
+            let usage = arity_error("a value and a metadata map");
+            Arc::new(move |args, _| match args {
+                [value, metadata] => with_meta(value, metadata),
+                _ => Err(usage()),
+            })
+        }
+        _ => {
+            let message = format!("unknown core builtin '{name}'");
+            Arc::new(move |_, _| Err(ClorureError::runtime(message.clone())))
+        }
+    }
 }

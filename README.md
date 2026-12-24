@@ -11,6 +11,14 @@ CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 nix develop --command sh -c \
   'cargo fmt --all --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked'
 ```
 
+## Try an expression
+
+Evaluate source given as arguments or on standard input:
+
+```sh
+cargo run --example eval -- '(defn square [x] (* x x)) (square 12)'
+```
+
 ## Before and after
 
 Input `.cljc` source using reader conditionals (`:clorure` branch selection), `#_` form discard, namespace switching, macros, and `loop`/`recur`:
@@ -36,10 +44,7 @@ return_value:  Some(Value::Int(15))
 ## Embedding in Rust
 
 ```rust
-use rust_clorure::clorure::env::AnalysisEnv;
-use rust_clorure::clorure::forms::Symbol;
-use rust_clorure::clorure::runtime::value::Value;
-use rust_clorure::clorure::session::Session;
+use clorure::{AnalysisEnv, Session, Symbol, Value};
 
 let mut session = Session::default();
 let outcome = session
@@ -60,10 +65,35 @@ assert_eq!(outcome.produced_vars, vec![Symbol::parse("app.pricing/sum-up-to")]);
 assert_eq!(outcome.return_value, Some(Value::Int(15)));
 ```
 
+`Session::default()` serves only the embedded core namespaces. Pass explicit source roots to load project namespaces, and limits to bound untrusted scripts:
+
+```rust
+use std::sync::Arc;
+
+use clorure::{AnalysisEnv, FileSystemLoader, Session, VmErrorKind, VmEvaluator, VmLimits};
+
+let mut session = Session::new(
+    Arc::new(FileSystemLoader::with_roots(vec!["src/scripts".into()])),
+    Arc::new(VmEvaluator::with_limits(VmLimits {
+        max_call_depth: 1_000,
+        fuel: Some(100_000),
+    })),
+);
+let error = session
+    .eval_str("(loop [] (recur))", AnalysisEnv::default())
+    .unwrap_err();
+
+assert_eq!(error.as_vm().unwrap().kind, VmErrorKind::ResourceLimit);
+```
+
+Host objects are reachable through `Session::bind_host_adapter` and `(clorure.host/invoke handle 'method arg ...)`, once the session holds every `Capability` that the adapter requires.
+
 ## Documentation
 
 - [Architecture](docs/architecture.md): compilation pipeline and runtime module boundaries.
 - [Compatibility](docs/compatibility.md): phased `.cljc` feature matrix and current reader/VM semantics.
+- [Release](docs/release.md): versioning and the tag-driven GitHub release.
+- [Changelog](CHANGELOG.md): contents of each version.
 
 ## License
 

@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use rust_clorure::clorure::forms::{FormKind, Symbol};
-use rust_clorure::clorure::reader::{Reader, ReaderOptions, read_all, read_all_with_options};
+use clorure::forms::{FormKind, Symbol};
+use clorure::reader::{Reader, ReaderOptions, read_all, read_all_with_options};
 
 #[test]
 fn reads_scalars_with_metadata() {
@@ -109,7 +109,7 @@ fn tagged_literal_registry_can_transform_values() {
     registry.insert(
         "inst".to_string(),
         Arc::new(|value, meta| {
-            Ok(rust_clorure::clorure::forms::Form::new(
+            Ok(clorure::forms::Form::new(
                 FormKind::TaggedLiteral {
                     tag: Symbol::parse("tagged/inst"),
                     value: Box::new(value),
@@ -160,7 +160,10 @@ fn metadata_reader_macro_desugars_into_with_meta_call() {
         FormKind::Map(entries) => {
             assert_eq!(entries.len(), 1);
             assert!(matches!(entries[0].0.value, FormKind::Keyword(_)));
-            assert!(matches!(entries[0].1.value, FormKind::Symbol(_)));
+            assert!(matches!(
+                &entries[0].1.value,
+                FormKind::Quote(tag) if matches!(tag.value, FormKind::Symbol(_))
+            ));
         }
         other => panic!("expected metadata map, got {other:?}"),
     }

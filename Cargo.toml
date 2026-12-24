@@ -1,5 +1,5 @@
 [package]
-name = "rust_clorure"
+name = "clorure"
 version = "0.1.0"
 edition = "2024"
 description = "Embeddable pure-Rust Clojure/ClojureScript (.cljc) reader, analyzer, and bytecode VM"

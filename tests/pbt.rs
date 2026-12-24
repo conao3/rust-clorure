@@ -1,11 +1,12 @@
-use rust_clorure::clorure::analyzer::analyze;
-use rust_clorure::clorure::backend::{bytecode, rust_backend};
-use rust_clorure::clorure::bootstrap;
-use rust_clorure::clorure::env::{AnalysisEnv, CompilerState};
-use rust_clorure::clorure::forms::{Form, FormKind, Keyword, ReaderMeta, Symbol};
-use rust_clorure::clorure::reader::read_all;
-use rust_clorure::clorure::runtime::builtin::BuiltinRegistry;
-use rust_clorure::clorure::session::Session;
+use clorure::analyzer::analyze;
+use clorure::backend::verify::verify_bytecode;
+use clorure::backend::{bytecode, rust_backend};
+use clorure::bootstrap;
+use clorure::env::{AnalysisEnv, CompilerState};
+use clorure::forms::{Form, FormKind, Keyword, ReaderMeta, Symbol};
+use clorure::reader::read_all;
+use clorure::runtime::builtin::BuiltinRegistry;
+use clorure::session::Session;
 
 struct SplitMix64 {
     state: u64,
@@ -241,7 +242,7 @@ fn gen_form(rng: &mut SplitMix64, depth: usize) -> Form {
 }
 
 #[test]
-fn random_strings_never_panic_reader_analyzer_or_bytecode_compiler() {
+fn random_strings_compile_to_verified_bytecode() {
     let mut rng = SplitMix64::new(0x517c_c1b7_2722_0a95);
     let base_state = bootstrap::empty_state();
 
@@ -251,7 +252,7 @@ fn random_strings_never_panic_reader_analyzer_or_bytecode_compiler() {
             let mut state = base_state.clone();
             for form in forms {
                 if let Ok(ast) = analyze(form, &mut state, AnalysisEnv::default()) {
-                    let _ = bytecode::emit(&ast);
+                    verify_bytecode(&bytecode::emit(&ast)).unwrap();
                     let _ = rust_backend::emit(&ast);
                 }
             }
@@ -260,7 +261,7 @@ fn random_strings_never_panic_reader_analyzer_or_bytecode_compiler() {
 }
 
 #[test]
-fn random_structured_forms_never_panic_analyzer_or_bytecode_compiler() {
+fn random_structured_forms_compile_to_verified_bytecode() {
     let mut rng = SplitMix64::new(0x9e37_79b9_7f4a_7c15);
     let base_state = bootstrap::empty_state();
 
@@ -268,7 +269,7 @@ fn random_structured_forms_never_panic_analyzer_or_bytecode_compiler() {
         let form = gen_form(&mut rng, 1 + (case_idx % 4));
         let mut state: CompilerState = base_state.clone();
         if let Ok(ast) = analyze(form, &mut state, AnalysisEnv::default()) {
-            let _ = bytecode::emit(&ast);
+            verify_bytecode(&bytecode::emit(&ast)).unwrap();
             let _ = rust_backend::emit(&ast);
         }
     }
@@ -279,15 +280,15 @@ fn independent_sessions_produce_deterministic_publics_and_asts() {
     let mut s1 = Session::default();
     let mut s2 = Session::default();
 
-    let mut ns_keys_1: Vec<_> = s1.compiler_state.namespaces.keys().cloned().collect();
-    let mut ns_keys_2: Vec<_> = s2.compiler_state.namespaces.keys().cloned().collect();
+    let mut ns_keys_1: Vec<_> = s1.compiler_state().namespaces.keys().cloned().collect();
+    let mut ns_keys_2: Vec<_> = s2.compiler_state().namespaces.keys().cloned().collect();
     ns_keys_1.sort();
     ns_keys_2.sort();
     assert_eq!(ns_keys_1, ns_keys_2);
 
     for ns in &ns_keys_1 {
-        let a1 = s1.compiler_state.namespace_analysis(ns).unwrap();
-        let a2 = s2.compiler_state.namespace_analysis(ns).unwrap();
+        let a1 = s1.compiler_state().namespace_analysis(ns).unwrap();
+        let a2 = s2.compiler_state().namespace_analysis(ns).unwrap();
         assert_eq!(a1.publics, a2.publics, "publics differed for {ns}");
     }
 

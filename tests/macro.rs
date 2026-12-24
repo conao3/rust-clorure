@@ -1,14 +1,12 @@
-use std::sync::Arc;
-
-use rust_clorure::clorure::analyzer::analyze;
-use rust_clorure::clorure::ast::AstOp;
-use rust_clorure::clorure::env::{AnalysisEnv, CompilerState};
-use rust_clorure::clorure::forms::{Form, FormKind, ReaderMeta, Symbol};
-use rust_clorure::clorure::macro_support::{
+use clorure::analyzer::analyze;
+use clorure::ast::AstOp;
+use clorure::env::{AnalysisEnv, CompilerState};
+use clorure::forms::{Form, FormKind, ReaderMeta, Symbol};
+use clorure::macro_support::{
     CompileTimeEffect, EvalPolicy, ExpansionBudget, MacroExpander, defmacro, gensym,
 };
-use rust_clorure::clorure::reader::read_all;
-use rust_clorure::clorure::runtime::value::{FnValue, Value};
+use clorure::reader::read_all;
+use clorure::runtime::value::{FnValue, Value};
 
 #[test]
 fn macroexpand_invokes_registered_macro_once() {
@@ -16,25 +14,20 @@ fn macroexpand_invokes_registered_macro_once() {
     defmacro(
         &mut state,
         Symbol::parse("demo.core/when"),
-        FnValue {
-            name: Some(Symbol::parse("demo.core/when")),
-            arity: 2,
-            func: Arc::new(|args| {
-                let [Value::Form(test), Value::Form(body)] = args else {
-                    return Err("when expects two forms".to_string());
-                };
-                Ok(Value::Form(Box::new(Form::new(
-                    FormKind::List(vec![
-                        Form::symbol(None, "if", test.meta.clone()),
-                        *test.clone(),
-                        *body.clone(),
-                        Form::new(FormKind::Nil, body.meta.clone()),
-                    ]),
-                    test.meta.clone(),
-                ))))
-            }),
-            meta: None,
-        },
+        FnValue::native(Some(Symbol::parse("demo.core/when")), 2, |args| {
+            let [Value::Form(test), Value::Form(body)] = args else {
+                return Err(clorure::ClorureError::runtime("when expects two forms"));
+            };
+            Ok(Value::Form(Box::new(Form::new(
+                FormKind::List(vec![
+                    Form::symbol(None, "if", test.meta.clone()),
+                    *test.clone(),
+                    *body.clone(),
+                    Form::new(FormKind::Nil, body.meta.clone()),
+                ]),
+                test.meta.clone(),
+            ))))
+        }),
     );
 
     let forms = read_all("(when true 42)").unwrap();
@@ -62,21 +55,16 @@ fn analyzer_expands_macros_before_building_ast() {
     defmacro(
         &mut state,
         Symbol::parse("demo.core/emit-do"),
-        FnValue {
-            name: Some(Symbol::parse("demo.core/emit-do")),
-            arity: 0,
-            func: Arc::new(|_| {
-                Ok(Value::Form(Box::new(Form::new(
-                    FormKind::List(vec![
-                        Form::symbol(None, "do", ReaderMeta::new(1, 1, 1, 1, None)),
-                        Form::new(FormKind::Int(1), ReaderMeta::new(1, 1, 1, 1, None)),
-                        Form::new(FormKind::Int(2), ReaderMeta::new(1, 1, 1, 1, None)),
-                    ]),
-                    ReaderMeta::new(1, 1, 1, 1, None),
-                ))))
-            }),
-            meta: None,
-        },
+        FnValue::native(Some(Symbol::parse("demo.core/emit-do")), 0, |_| {
+            Ok(Value::Form(Box::new(Form::new(
+                FormKind::List(vec![
+                    Form::symbol(None, "do", ReaderMeta::new(1, 1, 1, 1, None)),
+                    Form::new(FormKind::Int(1), ReaderMeta::new(1, 1, 1, 1, None)),
+                    Form::new(FormKind::Int(2), ReaderMeta::new(1, 1, 1, 1, None)),
+                ]),
+                ReaderMeta::new(1, 1, 1, 1, None),
+            ))))
+        }),
     );
 
     let form = read_all("(emit-do)").unwrap().remove(0);
@@ -141,18 +129,13 @@ fn self_recursive_macro_hits_max_depth() {
     defmacro(
         &mut state,
         Symbol::parse("demo.core/spin"),
-        FnValue {
-            name: Some(Symbol::parse("demo.core/spin")),
-            arity: 0,
-            func: Arc::new(|_| {
-                let meta = ReaderMeta::new(1, 1, 1, 1, None);
-                Ok(Value::Form(Box::new(Form::new(
-                    FormKind::List(vec![Form::symbol(None, "spin", meta.clone())]),
-                    meta,
-                ))))
-            }),
-            meta: None,
-        },
+        FnValue::native(Some(Symbol::parse("demo.core/spin")), 0, |_| {
+            let meta = ReaderMeta::new(1, 1, 1, 1, None);
+            Ok(Value::Form(Box::new(Form::new(
+                FormKind::List(vec![Form::symbol(None, "spin", meta.clone())]),
+                meta,
+            ))))
+        }),
     );
 
     let form = read_all("(spin)").unwrap().remove(0);
@@ -174,38 +157,33 @@ fn binary_macro_hits_max_expansions_across_analyze_tree() {
     defmacro(
         &mut state,
         Symbol::parse("demo.core/branch"),
-        FnValue {
-            name: Some(Symbol::parse("demo.core/branch")),
-            arity: 1,
-            func: Arc::new(|args| {
-                let [Value::Form(level)] = args else {
-                    return Err("branch expects one level".to_string());
-                };
-                let meta = level.meta.clone();
-                let FormKind::Int(n) = level.value else {
-                    return Err("expected int".to_string());
-                };
-                if n <= 0 {
-                    return Ok(Value::Form(Box::new(Form::new(FormKind::Int(1), meta))));
-                }
-                let child = Form::new(
-                    FormKind::List(vec![
-                        Form::symbol(None, "branch", meta.clone()),
-                        Form::new(FormKind::Int(n - 1), meta.clone()),
-                    ]),
-                    meta.clone(),
-                );
-                Ok(Value::Form(Box::new(Form::new(
-                    FormKind::List(vec![
-                        Form::symbol(None, "do", meta.clone()),
-                        child.clone(),
-                        child,
-                    ]),
-                    meta,
-                ))))
-            }),
-            meta: None,
-        },
+        FnValue::native(Some(Symbol::parse("demo.core/branch")), 1, |args| {
+            let [Value::Form(level)] = args else {
+                return Err(clorure::ClorureError::runtime("branch expects one level"));
+            };
+            let meta = level.meta.clone();
+            let FormKind::Int(n) = level.value else {
+                return Err(clorure::ClorureError::runtime("expected int"));
+            };
+            if n <= 0 {
+                return Ok(Value::Form(Box::new(Form::new(FormKind::Int(1), meta))));
+            }
+            let child = Form::new(
+                FormKind::List(vec![
+                    Form::symbol(None, "branch", meta.clone()),
+                    Form::new(FormKind::Int(n - 1), meta.clone()),
+                ]),
+                meta.clone(),
+            );
+            Ok(Value::Form(Box::new(Form::new(
+                FormKind::List(vec![
+                    Form::symbol(None, "do", meta.clone()),
+                    child.clone(),
+                    child,
+                ]),
+                meta,
+            ))))
+        }),
     );
 
     let form = read_all("(branch 8)").unwrap().remove(0);
@@ -232,7 +210,7 @@ fn analyzer_enforces_eval_policy_for_ns_and_defmacro() {
     let mut expander = MacroExpander::new(ExpansionBudget::default(), policy);
 
     let ns_form = read_all("(ns blocked.core)").unwrap().remove(0);
-    let ns_err = rust_clorure::clorure::analyzer::analyze_with_expander(
+    let ns_err = clorure::analyzer::analyze_with_expander(
         ns_form,
         &mut state,
         AnalysisEnv::default(),
@@ -242,7 +220,7 @@ fn analyzer_enforces_eval_policy_for_ns_and_defmacro() {
     assert!(ns_err.message.contains("not allowed"), "{ns_err}");
 
     let macro_form = read_all("(defmacro blocked [] 1)").unwrap().remove(0);
-    let macro_err = rust_clorure::clorure::analyzer::analyze_with_expander(
+    let macro_err = clorure::analyzer::analyze_with_expander(
         macro_form,
         &mut state,
         AnalysisEnv::default(),
@@ -254,18 +232,15 @@ fn analyzer_enforces_eval_policy_for_ns_and_defmacro() {
 
 #[test]
 fn macro_error_display_includes_file_when_present() {
-    use rust_clorure::clorure::reader::{ReaderOptions, read_all_with_options};
+    use clorure::reader::{ReaderOptions, read_all_with_options};
 
     let mut state = CompilerState::default();
     defmacro(
         &mut state,
         Symbol::parse("demo.core/boom"),
-        FnValue {
-            name: Some(Symbol::parse("demo.core/boom")),
-            arity: 0,
-            func: Arc::new(|_| Err("macro exploded".to_string())),
-            meta: None,
-        },
+        FnValue::native(Some(Symbol::parse("demo.core/boom")), 0, |_| {
+            Err(clorure::ClorureError::runtime("macro exploded"))
+        }),
     );
 
     let form = read_all_with_options(

@@ -1,9 +1,10 @@
 use crate::clorure::ast::{AstNode, AstOp};
+use crate::clorure::core::{CORE_MACROS_NS, CORE_NS};
 use crate::clorure::env::{
     AnalysisContext, AnalysisEnv, CompilerState, CompilerWarning, NamespaceAnalysis,
 };
-use crate::clorure::forms::{Form, FormKind, Symbol};
-use crate::clorure::macro_support::{CompileTimeEffect, MacroExpander};
+use crate::clorure::forms::{Form, FormKind, ReaderMeta, Symbol};
+use crate::clorure::macro_support::{CompileTimeEffect, MacroError, MacroExpander};
 use crate::clorure::runtime::value::Value;
 
 const MAX_ANALYSIS_DEPTH: usize = 128;
@@ -12,6 +13,8 @@ const MAX_ANALYSIS_DEPTH: usize = 128;
 pub struct AnalyzerError {
     pub message: String,
     pub form: Box<Form>,
+    /// The macro expansion failure behind this error, if there is one.
+    pub macro_error: Option<Box<MacroError>>,
 }
 
 type ParsedFnMethod = (Vec<Symbol>, Option<Symbol>, Vec<Form>);
@@ -21,6 +24,15 @@ impl AnalyzerError {
         Self {
             message: message.into(),
             form: Box::new(form),
+            macro_error: None,
+        }
+    }
+
+    fn from_macro(error: MacroError) -> Self {
+        Self {
+            message: error.message.clone(),
+            form: Box::new(Form::new(FormKind::Nil, error.meta.clone())),
+            macro_error: Some(Box::new(error)),
         }
     }
 }
@@ -72,15 +84,30 @@ fn analyze_at(
         | FormKind::Bool(_)
         | FormKind::Int(_)
         | FormKind::String(_)
-        | FormKind::Keyword(_)
-        | FormKind::Vector(_)
-        | FormKind::Map(_) => analyze_constant(form, state, env),
+        | FormKind::Keyword(_) => analyze_constant(form, state, env),
+        FormKind::Vector(_) | FormKind::Map(_) if is_constant(&form) => {
+            analyze_constant(form, state, env)
+        }
+        FormKind::Vector(items) => {
+            analyze_collection(AstOp::Vector, form, items, state, env, expander, next_depth)
+        }
+        FormKind::Map(entries) => {
+            let items = entries.into_iter().flat_map(|(key, value)| [key, value]);
+            let items = items.collect();
+            analyze_collection(AstOp::Map, form, items, state, env, expander, next_depth)
+        }
         FormKind::Symbol(symbol) => analyze_symbol(form, symbol, state, env),
-        FormKind::Quote(inner) => analyze_quote(form, inner.as_ref().clone(), state, env),
+        FormKind::Quote(inner) => analyze_quote(form, &inner, env),
         FormKind::List(items) => {
             analyze_list(form, items, state, env, recur_arity, expander, next_depth)
         }
-        FormKind::SyntaxQuote(inner) => analyze_quote(form, inner.as_ref().clone(), state, env),
+        FormKind::SyntaxQuote(inner) => {
+            let expanded = SyntaxQuoteExpander { state, env: &env }.expand(&inner, 0)?;
+            if let FormKind::Quote(quoted) = &expanded.value {
+                return analyze_quote(form, quoted, env);
+            }
+            analyze_at(expanded, state, env, None, expander, next_depth)
+        }
         FormKind::Unquote(_) | FormKind::UnquoteSplicing(_) => Err(AnalyzerError::new(
             "unquote forms are only valid inside syntax-quote",
             form,
@@ -94,8 +121,8 @@ fn analyze_constant(
     state: &mut CompilerState,
     env: AnalysisEnv,
 ) -> Result<AstNode, AnalyzerError> {
-    let value =
-        Value::from_form(&form).map_err(|message| AnalyzerError::new(message, form.clone()))?;
+    let value = Value::from_form(&form)
+        .map_err(|error| AnalyzerError::new(error.to_string(), form.clone()))?;
     let idx = state.add_constant(value.clone());
     Ok(AstNode::new(AstOp::Constant, env, form)
         .with_tag(Symbol::parse("const"))
@@ -130,13 +157,211 @@ fn analyze_symbol(
     Ok(AstNode::new(AstOp::SymbolRef, env, form).with_attr("symbol", Value::symbol(resolved)))
 }
 
-fn analyze_quote(
+fn analyze_quote(form: Form, quoted: &Form, env: AnalysisEnv) -> Result<AstNode, AnalyzerError> {
+    let value = Value::from_form(quoted)
+        .map_err(|error| AnalyzerError::new(error.to_string(), form.clone()))?;
+    Ok(AstNode::new(AstOp::Quote, env, form).with_attr("quoted", value))
+}
+
+/// Reports whether a form evaluates to itself.
+fn is_constant(form: &Form) -> bool {
+    match &form.value {
+        FormKind::Nil
+        | FormKind::Bool(_)
+        | FormKind::Int(_)
+        | FormKind::String(_)
+        | FormKind::Keyword(_) => true,
+        FormKind::Vector(items) => items.iter().all(is_constant),
+        FormKind::Map(entries) => entries
+            .iter()
+            .all(|(key, value)| is_constant(key) && is_constant(value)),
+        _ => false,
+    }
+}
+
+/// Builds a node whose children are the items, evaluated in order.
+fn analyze_collection(
+    op: AstOp,
     form: Form,
-    quoted: Form,
-    _state: &mut CompilerState,
+    items: Vec<Form>,
+    state: &mut CompilerState,
     env: AnalysisEnv,
+    expander: &mut MacroExpander,
+    depth: usize,
 ) -> Result<AstNode, AnalyzerError> {
-    Ok(AstNode::new(AstOp::Quote, env, form).with_attr("quoted", Value::Form(Box::new(quoted))))
+    let mut children = Vec::with_capacity(items.len());
+    for item in items {
+        children.push(analyze_at(item, state, env.clone(), None, expander, depth)?);
+    }
+    Ok(AstNode::new(op, env, form).with_children(children))
+}
+
+/// Deepest nesting of syntax-quotes inside one another; each level multiplies the expansion size.
+const MAX_SYNTAX_QUOTE_NESTING: usize = 3;
+
+/// Lowers a syntax-quoted form to calls that build the form when evaluated.
+struct SyntaxQuoteExpander<'a> {
+    state: &'a CompilerState,
+    env: &'a AnalysisEnv,
+}
+
+impl SyntaxQuoteExpander<'_> {
+    fn expand(&self, form: &Form, nesting: usize) -> Result<Form, AnalyzerError> {
+        let meta = &form.meta;
+        match &form.value {
+            FormKind::Nil
+            | FormKind::Bool(_)
+            | FormKind::Int(_)
+            | FormKind::String(_)
+            | FormKind::Keyword(_) => Ok(form.clone()),
+            FormKind::Unquote(inner) => Ok(inner.as_ref().clone()),
+            FormKind::UnquoteSplicing(_) => Err(AnalyzerError::new(
+                "unquote-splicing is only valid inside a collection",
+                form.clone(),
+            )),
+            FormKind::SyntaxQuote(inner) => {
+                if nesting >= MAX_SYNTAX_QUOTE_NESTING {
+                    return Err(AnalyzerError::new(
+                        format!(
+                            "maximum syntax-quote nesting ({MAX_SYNTAX_QUOTE_NESTING}) exceeded"
+                        ),
+                        form.clone(),
+                    ));
+                }
+                let expanded = self.expand(inner, nesting + 1)?;
+                self.expand(&expanded, nesting + 1)
+            }
+            _ if !contains_unquote(form) => Ok(Form::new(
+                FormKind::Quote(Box::new(self.resolve(form))),
+                meta.clone(),
+            )),
+            FormKind::List(items) => self.expand_items(items.iter(), nesting, meta),
+            FormKind::Quote(inner) => {
+                let quote = Form::symbol(None, "quote", meta.clone());
+                self.expand_items([&quote, inner.as_ref()].into_iter(), nesting, meta)
+            }
+            FormKind::Vector(items) => {
+                let items = self.expand_items(items.iter(), nesting, meta)?;
+                Ok(apply_core("vector", items, meta))
+            }
+            FormKind::Map(entries) => {
+                let items = entries.iter().flat_map(|(key, value)| [key, value]);
+                let items = self.expand_items(items, nesting, meta)?;
+                Ok(apply_core("hash-map", items, meta))
+            }
+            FormKind::Symbol(_) | FormKind::TaggedLiteral { .. } => Err(AnalyzerError::new(
+                "unquote is not supported inside a tagged literal",
+                form.clone(),
+            )),
+        }
+    }
+
+    fn expand_items<'f>(
+        &self,
+        items: impl Iterator<Item = &'f Form>,
+        nesting: usize,
+        meta: &ReaderMeta,
+    ) -> Result<Form, AnalyzerError> {
+        let parts = items
+            .map(|item| match &item.value {
+                FormKind::UnquoteSplicing(inner) => Ok(inner.as_ref().clone()),
+                _ => Ok(core_call(
+                    "list",
+                    vec![self.expand(item, nesting)?],
+                    &item.meta,
+                )),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let concat = core_call("concat", parts, meta);
+        Ok(core_call("seq", vec![concat], meta))
+    }
+
+    fn resolve(&self, form: &Form) -> Form {
+        let resolve_all = |items: &[Form]| items.iter().map(|item| self.resolve(item)).collect();
+        let value = match &form.value {
+            FormKind::Symbol(symbol) => FormKind::Symbol(self.resolve_symbol(symbol)),
+            FormKind::List(items) => FormKind::List(resolve_all(items)),
+            FormKind::Vector(items) => FormKind::Vector(resolve_all(items)),
+            FormKind::Map(entries) => FormKind::Map(
+                entries
+                    .iter()
+                    .map(|(key, value)| (self.resolve(key), self.resolve(value)))
+                    .collect(),
+            ),
+            FormKind::Quote(inner) => FormKind::Quote(Box::new(self.resolve(inner))),
+            other => other.clone(),
+        };
+        Form::new(value, form.meta.clone())
+    }
+
+    /// Replaces the current-namespace or alias qualifier written by the reader with the namespace
+    /// that defines the name.
+    fn resolve_symbol(&self, symbol: &Symbol) -> Symbol {
+        let Some(namespace) = symbol.namespace() else {
+            return symbol.clone();
+        };
+        let analysis = self.state.namespace_analysis(&self.env.ns);
+        if let Some(target) = analysis.and_then(|analysis| {
+            analysis
+                .requires
+                .get(namespace)
+                .or_else(|| analysis.require_macros.get(namespace))
+        }) {
+            return Symbol::new(Some(target.to_string()), symbol.name());
+        }
+        if self.env.ns.to_string() != namespace || self.state.vars.contains_key(symbol) {
+            return symbol.clone();
+        }
+        if let Some(target) = analysis.and_then(|analysis| {
+            [
+                &analysis.renames,
+                &analysis.uses,
+                &analysis.rename_macros,
+                &analysis.use_macros,
+            ]
+            .into_iter()
+            .find_map(|table| table.get(symbol.name()))
+        }) {
+            return target.clone();
+        }
+        let defined_in = |ns: &str| {
+            let candidate = Symbol::new(Some(ns.to_string()), symbol.name());
+            self.state.vars.contains_key(&candidate)
+        };
+        if defined_in(CORE_NS) || defined_in(CORE_MACROS_NS) {
+            return Symbol::new(Some(CORE_NS.to_string()), symbol.name());
+        }
+        symbol.clone()
+    }
+}
+
+fn contains_unquote(form: &Form) -> bool {
+    match &form.value {
+        FormKind::Unquote(_) | FormKind::UnquoteSplicing(_) | FormKind::SyntaxQuote(_) => true,
+        FormKind::List(items) | FormKind::Vector(items) => items.iter().any(contains_unquote),
+        FormKind::Map(entries) => entries
+            .iter()
+            .any(|(key, value)| contains_unquote(key) || contains_unquote(value)),
+        FormKind::Quote(inner) | FormKind::TaggedLiteral { value: inner, .. } => {
+            contains_unquote(inner)
+        }
+        _ => false,
+    }
+}
+
+fn core_symbol(name: &str, meta: &ReaderMeta) -> Form {
+    Form::symbol(Some(CORE_NS.to_string()), name, meta.clone())
+}
+
+fn core_call(name: &str, args: Vec<Form>, meta: &ReaderMeta) -> Form {
+    let items = std::iter::once(core_symbol(name, meta))
+        .chain(args)
+        .collect();
+    Form::new(FormKind::List(items), meta.clone())
+}
+
+fn apply_core(name: &str, items: Form, meta: &ReaderMeta) -> Form {
+    core_call("apply", vec![core_symbol(name, meta), items], meta)
 }
 
 fn analyze_list(
@@ -157,12 +382,12 @@ fn analyze_list(
         && !symbol.is_qualified()
         && env.locals.contains_key(symbol.name())
     {
-        return analyze_invoke(form, items, state, env, expander, depth);
+        return analyze_collection(AstOp::Invoke, form, items, state, env, expander, depth);
     }
 
     if let Some(expanded) = expander
         .macroexpand_1(&form, state, &env)
-        .map_err(|error| AnalyzerError::new(error.message, Form::new(FormKind::Nil, error.meta)))?
+        .map_err(AnalyzerError::from_macro)?
     {
         return analyze_at(
             expanded,
@@ -189,15 +414,15 @@ fn analyze_list(
             "do" => analyze_do(form, &items[1..], state, env, recur_arity, expander, depth),
             "loop" => analyze_loop(form, &items[1..], state, env, expander, depth),
             "recur" => analyze_recur(form, &items[1..], state, env, recur_arity, expander, depth),
-            "quote" => analyze_quote_special(form, &items[1..], state, env),
+            "quote" => analyze_quote_special(form, &items[1..], env),
             "var" => analyze_var(form, &items[1..], state, env),
             "try" => analyze_try(form, &items[1..], state, env, expander, depth),
             "throw" => analyze_throw(form, &items[1..], state, env, expander, depth),
-            _ => analyze_invoke(form, items, state, env, expander, depth),
+            _ => analyze_collection(AstOp::Invoke, form, items, state, env, expander, depth),
         };
     }
 
-    analyze_invoke(form, items, state, env, expander, depth)
+    analyze_collection(AstOp::Invoke, form, items, state, env, expander, depth)
 }
 
 fn analyze_ns(
@@ -209,7 +434,7 @@ fn analyze_ns(
 ) -> Result<AstNode, AnalyzerError> {
     expander
         .ensure_effect_allowed(CompileTimeEffect::DefineNamespace, form.meta.clone())
-        .map_err(|error| AnalyzerError::new(error.message, form.clone()))?;
+        .map_err(AnalyzerError::from_macro)?;
     let ns_form = args
         .first()
         .cloned()
@@ -239,13 +464,34 @@ fn analyze_def(
         ));
     }
     let symbol = expect_symbol(args[0].clone())?;
-    let init = analyze_at(args[1].clone(), state, env.clone(), None, expander, depth)?;
     let qualified = symbol.qualify(env.ns.to_string());
-    state.register_var(qualified.clone(), Value::Nil);
+    let init = analyze_definition(&qualified, args[1].clone(), state, &env, expander, depth)?;
     Ok(AstNode::new(AstOp::Def, env, form)
         .with_tag(Symbol::parse("var"))
         .with_children(vec![init])
         .with_attr("name", Value::symbol(qualified)))
+}
+
+/// Analyzes an initializer that may refer to the name being defined.
+fn analyze_definition(
+    name: &Symbol,
+    init: Form,
+    state: &mut CompilerState,
+    env: &AnalysisEnv,
+    expander: &mut MacroExpander,
+    depth: usize,
+) -> Result<AstNode, AnalyzerError> {
+    let is_new = state.resolve_var(name).is_none();
+    if is_new {
+        state.register_var(name.clone(), Value::Nil);
+    }
+    let result = analyze_at(init, state, env.clone(), None, expander, depth);
+    if result.is_ok() {
+        state.register_var(name.clone(), Value::Nil);
+    } else if is_new {
+        state.unregister_var(name);
+    }
+    result
 }
 
 fn analyze_defmacro(
@@ -258,7 +504,7 @@ fn analyze_defmacro(
 ) -> Result<AstNode, AnalyzerError> {
     expander
         .ensure_effect_allowed(CompileTimeEffect::DefineMacro, form.meta.clone())
-        .map_err(|error| AnalyzerError::new(error.message, form.clone()))?;
+        .map_err(AnalyzerError::from_macro)?;
     let (symbol_form, fn_form) = match args {
         [symbol, fn_form] => (symbol.clone(), fn_form.clone()),
         [symbol, params_form, body @ ..] => (
@@ -281,9 +527,8 @@ fn analyze_defmacro(
         }
     };
     let symbol = expect_symbol(symbol_form)?;
-    let init = analyze_at(fn_form, state, env.clone(), None, expander, depth)?;
     let qualified = symbol.qualify(env.ns.to_string());
-    state.register_var(qualified.clone(), Value::Nil);
+    let init = analyze_definition(&qualified, fn_form, state, &env, expander, depth)?;
     Ok(AstNode::new(AstOp::DefMacro, env, form)
         .with_tag(Symbol::parse("var"))
         .with_children(vec![init])
@@ -732,14 +977,12 @@ fn analyze_recur(
 fn analyze_quote_special(
     form: Form,
     args: &[Form],
-    _state: &mut CompilerState,
     env: AnalysisEnv,
 ) -> Result<AstNode, AnalyzerError> {
-    if args.len() != 1 {
+    let [quoted] = args else {
         return Err(AnalyzerError::new("quote requires one form", form));
-    }
-    Ok(AstNode::new(AstOp::Quote, env, form)
-        .with_attr("quoted", Value::Form(Box::new(args[0].clone()))))
+    };
+    analyze_quote(form, quoted, env)
 }
 
 fn analyze_var(
@@ -871,21 +1114,6 @@ fn analyze_throw(
     }
     let value = analyze_at(args[0].clone(), state, env.clone(), None, expander, depth)?;
     Ok(AstNode::new(AstOp::Throw, env, form).with_children(vec![value]))
-}
-
-fn analyze_invoke(
-    form: Form,
-    items: Vec<Form>,
-    state: &mut CompilerState,
-    env: AnalysisEnv,
-    expander: &mut MacroExpander,
-    depth: usize,
-) -> Result<AstNode, AnalyzerError> {
-    let mut children = Vec::with_capacity(items.len());
-    for item in items {
-        children.push(analyze_at(item, state, env.clone(), None, expander, depth)?);
-    }
-    Ok(AstNode::new(AstOp::Invoke, env, form).with_children(children))
 }
 
 fn expect_symbol(form: Form) -> Result<Symbol, AnalyzerError> {
@@ -1121,11 +1349,10 @@ fn parse_ns_metadata(
             _ => {}
         }
     }
-    if ns_symbol.to_string() == crate::clorure::core::CORE_NS {
-        analysis.require_macros.insert(
-            crate::clorure::core::CORE_MACROS_NS.to_string(),
-            Symbol::parse(crate::clorure::core::CORE_MACROS_NS),
-        );
+    if ns_symbol.to_string() == CORE_NS {
+        analysis
+            .require_macros
+            .insert(CORE_MACROS_NS.to_string(), Symbol::parse(CORE_MACROS_NS));
     }
     Ok(analysis)
 }
@@ -1385,6 +1612,6 @@ fn expect_binding_vector(form: Form) -> Result<Vec<(Symbol, Form)>, AnalyzerErro
     }
 }
 
-fn default_meta() -> crate::clorure::forms::ReaderMeta {
-    crate::clorure::forms::ReaderMeta::new(1, 1, 1, 1, None)
+fn default_meta() -> ReaderMeta {
+    ReaderMeta::new(1, 1, 1, 1, None)
 }

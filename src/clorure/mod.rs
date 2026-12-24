@@ -6,6 +6,7 @@ pub mod bootstrap;
 pub mod compiler;
 pub mod core;
 pub mod env;
+pub mod error;
 pub mod forms;
 pub mod interop;
 pub mod macro_support;

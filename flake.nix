@@ -4,9 +4,13 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     flake-utils.url = "github:numtide/flake-utils";
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
-  outputs = { self, nixpkgs, flake-utils }:
+  outputs = { self, nixpkgs, flake-utils, rust-overlay }:
     let
       supportedSystems = nixpkgs.lib.unique (
         flake-utils.lib.defaultSystems ++ [ "aarch64-linux" "x86_64-darwin" ]
@@ -16,8 +20,17 @@
       let
         pkgs = import nixpkgs {
           inherit system;
+          overlays = [ rust-overlay.overlays.default ];
         };
         lib = pkgs.lib;
+        rustToolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
+        devToolchain = rustToolchain.override {
+          extensions = [ "rust-analyzer" "rust-src" ];
+        };
+        rustPlatform = pkgs.makeRustPlatform {
+          cargo = rustToolchain;
+          rustc = rustToolchain;
+        };
         src = lib.cleanSourceWith {
           src = ./.;
           filter = path: type:
@@ -36,27 +49,26 @@
         };
       in
       {
-        packages.default = pkgs.rustPlatform.buildRustPackage (commonArgs // {
+        packages.default = rustPlatform.buildRustPackage (commonArgs // {
           installPhase = ''
             runHook preInstall
             mkdir -p "$out/lib"
-            find target -name 'librust_clorure*.rlib' -exec cp {} "$out/lib/" \;
+            find target -name 'libclorure*.rlib' -exec cp {} "$out/lib/" \;
             runHook postInstall
           '';
         });
 
         checks = {
           fmt = pkgs.runCommand "rust-clorure-fmt" {
-            nativeBuildInputs = [ pkgs.cargo pkgs.rustc pkgs.rustfmt ];
+            nativeBuildInputs = [ rustToolchain ];
           } ''
             cd ${src}
             cargo fmt --all --check
             touch "$out"
           '';
 
-          clippy = pkgs.rustPlatform.buildRustPackage (commonArgs // {
+          clippy = rustPlatform.buildRustPackage (commonArgs // {
             pname = "rust-clorure-clippy";
-            nativeBuildInputs = [ pkgs.clippy ];
             buildPhase = ''
               runHook preBuild
               cargo clippy --offline --locked --all-targets -- -D warnings
@@ -68,7 +80,7 @@
             '';
           });
 
-          test = pkgs.rustPlatform.buildRustPackage (commonArgs // {
+          test = rustPlatform.buildRustPackage (commonArgs // {
             pname = "rust-clorure-test";
             checkPhase = ''
               runHook preCheck
@@ -80,19 +92,24 @@
               mkdir -p "$out"
             '';
           });
+
+          formal = pkgs.runCommand "clorure-formal" {
+            nativeBuildInputs = [ pkgs.lean4 ];
+          } ''
+            for file in ${./formal}/*.lean; do
+              lean "$file"
+            done
+            touch "$out"
+          '';
         };
 
         devShells.default = pkgs.mkShell {
           packages =
             with pkgs;
             [
-              cargo
               cargo-watch
-              clippy
+              devToolchain
               pkg-config
-              rust-analyzer
-              rustc
-              rustfmt
             ]
             ++ lib.optionals stdenv.hostPlatform.isLinux [
               mold
@@ -102,7 +119,7 @@
             ];
 
           shellHook = ''
-            export RUST_SRC_PATH="${pkgs.rustPlatform.rustLibSrc}"
+            export RUST_SRC_PATH="${devToolchain}/lib/rustlib/src/rust/library"
             echo "Rust development shell ready"
           '';
         };

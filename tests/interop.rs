@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
-use rust_clorure::clorure::forms::Symbol;
-use rust_clorure::clorure::interop::rust::{Capability, HostAdapter, InteropRegistry};
-use rust_clorure::clorure::runtime::builtin::{BuiltinError, BuiltinRegistry, CallContext};
-use rust_clorure::clorure::runtime::value::Value;
+use clorure::forms::Symbol;
+use clorure::interop::rust::{Capability, HostAdapter, InteropRegistry};
+use clorure::runtime::builtin::{BuiltinRegistry, CallContext};
+use clorure::runtime::value::Value;
+use clorure::{AnalysisEnv, ClorureError, Session};
 
 struct EchoAdapter;
 
@@ -17,10 +18,10 @@ impl HostAdapter for EchoAdapter {
         method: &Symbol,
         args: &[Value],
         _context: &CallContext,
-    ) -> Result<Value, BuiltinError> {
+    ) -> Result<Value, ClorureError> {
         match method.to_string().as_str() {
             "echo" => Ok(Value::vector(args.to_vec())),
-            _ => Err(BuiltinError::new("unknown method")),
+            _ => Err(ClorureError::runtime("unknown method")),
         }
     }
 
@@ -36,7 +37,7 @@ fn builtin_registry_invokes_registered_function() {
         Symbol::parse("clorure.core/inc"),
         Arc::new(|args, _| match args {
             [Value::Int(value)] => Ok(Value::Int(value + 1)),
-            _ => Err(BuiltinError::new("inc expects one int")),
+            _ => Err(ClorureError::runtime("inc expects one int")),
         }),
     );
 
@@ -72,7 +73,7 @@ fn interop_registry_requires_capabilities() {
             &Symbol::parse("echo"),
             &[Value::String("hello".to_string())],
             &CallContext {
-                capabilities_enabled: true,
+                capabilities: [Capability::Clock].into(),
                 ..CallContext::default()
             },
         )
@@ -85,4 +86,40 @@ fn interop_registry_requires_capabilities() {
         registry.adapter_capabilities(handle),
         Some(vec![Capability::Clock])
     );
+}
+
+#[test]
+fn scripts_call_host_adapters_only_with_granted_capabilities() {
+    let mut session = Session::default();
+    session.bind_host_adapter(Symbol::parse("user/clock"), Arc::new(EchoAdapter));
+    let call = "(clorure.host/invoke clock 'echo 1 :a)";
+    let eval = |session: &mut Session, source: &str| {
+        session
+            .eval_str(source, AnalysisEnv::default())
+            .map(|outcome| outcome.return_value.unwrap().to_string())
+            .map_err(|error| error.to_string())
+    };
+
+    session.grant_capability(Capability::Network);
+    let denied = eval(&mut session, call).unwrap_err();
+    assert!(
+        denied.contains("'EchoAdapter' requires the 'clock' capability"),
+        "{denied}"
+    );
+
+    session.grant_capability(Capability::Clock);
+    assert_eq!(eval(&mut session, call).as_deref(), Ok("[1 :a]"));
+
+    let during_expansion = eval(
+        &mut session,
+        "(defmacro leak [] (clorure.host/invoke clock 'echo 1)) (leak)",
+    )
+    .unwrap_err();
+    assert!(
+        during_expansion.contains("not allowed during macro expansion"),
+        "{during_expansion}"
+    );
+
+    session.revoke_capability(Capability::Clock);
+    assert!(eval(&mut session, call).is_err());
 }

@@ -69,6 +69,17 @@ impl CompilerState {
         self.vars.insert(symbol, value);
     }
 
+    /// Removes a var and its entry in the namespace publics.
+    pub fn unregister_var(&mut self, symbol: &Symbol) {
+        if let Some(analysis) = symbol
+            .namespace()
+            .and_then(|ns| self.namespaces.get_mut(&Symbol::parse(ns)))
+        {
+            analysis.publics.retain(|public| public != symbol);
+        }
+        self.vars.remove(symbol);
+    }
+
     pub fn register_macro(&mut self, symbol: Symbol, func: FnValue) {
         self.vars.insert(symbol, Value::Macro(func));
     }

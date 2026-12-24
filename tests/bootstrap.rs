@@ -1,7 +1,7 @@
-use rust_clorure::clorure::bootstrap::{CoreDump, dump_core, empty_state, load_analysis_cache};
-use rust_clorure::clorure::env::{CompilerState, NamespaceAnalysis};
-use rust_clorure::clorure::forms::Symbol;
-use rust_clorure::clorure::runtime::value::Value;
+use clorure::bootstrap::{CoreDump, dump_core, empty_state, load_analysis_cache};
+use clorure::env::{CompilerState, NamespaceAnalysis};
+use clorure::forms::Symbol;
+use clorure::runtime::value::Value;
 
 #[test]
 fn empty_state_preloads_core_like_cljs_js() {

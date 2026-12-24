@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "rust_clorure"
+name = "clorure"
 version = "0.1.0"

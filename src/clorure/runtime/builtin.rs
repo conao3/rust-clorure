@@ -1,38 +1,21 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::clorure::error::ClorureError;
 use crate::clorure::forms::Symbol;
+use crate::clorure::interop::rust::Capability;
 use crate::clorure::runtime::value::{FnValue, Value};
 
 pub type BuiltinFn =
-    Arc<dyn Fn(&[Value], &CallContext) -> Result<Value, BuiltinError> + Send + Sync>;
+    Arc<dyn Fn(&[Value], &CallContext) -> Result<Value, ClorureError> + Send + Sync>;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BuiltinError {
-    pub message: String,
-}
-
-impl BuiltinError {
-    pub fn new(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-        }
-    }
-}
-
-impl std::fmt::Display for BuiltinError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.message)
-    }
-}
-
-impl std::error::Error for BuiltinError {}
-
+/// Execution context handed to core functions and host adapters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallContext {
     pub current_ns: Symbol,
     pub file: Option<String>,
-    pub capabilities_enabled: bool,
+    /// Capabilities the host granted to the running script.
+    pub capabilities: HashSet<Capability>,
 }
 
 impl Default for CallContext {
@@ -40,7 +23,7 @@ impl Default for CallContext {
         Self {
             current_ns: Symbol::parse("user"),
             file: None,
-            capabilities_enabled: false,
+            capabilities: HashSet::new(),
         }
     }
 }
@@ -64,11 +47,11 @@ impl BuiltinRegistry {
         symbol: &Symbol,
         args: &[Value],
         context: &CallContext,
-    ) -> Result<Value, BuiltinError> {
+    ) -> Result<Value, ClorureError> {
         let function = self
             .functions
             .get(symbol)
-            .ok_or_else(|| BuiltinError::new(format!("unknown builtin '{symbol}'")))?;
+            .ok_or_else(|| ClorureError::runtime(format!("unknown builtin '{symbol}'")))?;
         function(args, context)
     }
 
@@ -77,30 +60,18 @@ impl BuiltinRegistry {
             .functions
             .iter()
             .map(|(symbol, function)| {
+                let context = CallContext {
+                    current_ns: Symbol::parse(symbol.namespace().unwrap_or("user")),
+                    ..CallContext::default()
+                };
+                let function = Arc::clone(function);
                 (
                     symbol.clone(),
-                    Value::Fn(FnValue {
-                        name: Some(symbol.clone()),
-                        arity: usize::MAX,
-                        func: {
-                            let symbol = symbol.clone();
-                            let function = Arc::clone(function);
-                            Arc::new(move |args| {
-                                function(
-                                    args,
-                                    &CallContext {
-                                        current_ns: symbol
-                                            .namespace()
-                                            .map(Symbol::parse)
-                                            .unwrap_or_else(|| Symbol::parse("user")),
-                                        ..CallContext::default()
-                                    },
-                                )
-                                .map_err(|error| error.message)
-                            })
-                        },
-                        meta: None,
-                    }),
+                    Value::Fn(FnValue::native(
+                        Some(symbol.clone()),
+                        usize::MAX,
+                        move |args| function(args, &context),
+                    )),
                 )
             })
             .collect::<Vec<_>>();

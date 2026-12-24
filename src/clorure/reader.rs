@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::clorure::forms::{Form, FormKind, Keyword, ReaderMeta, Symbol};
+use crate::clorure::forms::{Form, FormKind, Keyword, ReaderMeta, SPECIAL_FORMS, Symbol};
 
 type ReaderResult<T> = Result<T, ReaderError>;
 type TaggedLiteralHandler = Arc<dyn Fn(Form, ReaderMeta) -> ReaderResult<Form> + Send + Sync>;
@@ -237,6 +237,12 @@ impl Reader {
         let mut entries = Vec::with_capacity(items.len() / 2);
         while let (Some(key), Some(value)) = (items.next(), items.next()) {
             entries.push((key, value));
+        }
+        if let Some(duplicate) = Form::first_duplicate(entries.iter().map(|(key, _)| key)) {
+            return Err(ReaderError::new(
+                "map literal contains a duplicate key",
+                duplicate.meta.clone(),
+            ));
         }
 
         Ok(ParsedItem::Form(
@@ -503,15 +509,13 @@ impl Reader {
 
     fn expand_syntax_quote(&self, form: Form) -> ReaderResult<Form> {
         let mut gensyms = HashMap::new();
-        let mut next_gensym_id = 0usize;
-        self.expand_syntax_quote_inner(form, &mut gensyms, &mut next_gensym_id)
+        self.expand_syntax_quote_inner(form, &mut gensyms)
     }
 
     fn expand_syntax_quote_inner(
         &self,
         form: Form,
         gensyms: &mut HashMap<String, Symbol>,
-        next_gensym_id: &mut usize,
     ) -> ReaderResult<Form> {
         let meta = form.meta.clone();
         let value = match form.value {
@@ -519,14 +523,10 @@ impl Reader {
                 if !symbol.is_qualified() && symbol.name().ends_with('#') {
                     let gensym = gensyms
                         .entry(symbol.name().to_string())
-                        .or_insert_with(|| {
-                            *next_gensym_id += 1;
-                            let base = symbol.name().trim_end_matches('#');
-                            Symbol::parse(&format!("{base}__gensym__{}", *next_gensym_id))
-                        })
+                        .or_insert_with(|| Symbol::gensym(symbol.name().trim_end_matches('#')))
                         .clone();
                     FormKind::Symbol(gensym)
-                } else if !symbol.is_qualified() {
+                } else if !symbol.is_qualified() && !SPECIAL_FORMS.contains(&symbol.name()) {
                     FormKind::Symbol(symbol.qualify(self.options.current_ns.clone()))
                 } else {
                     FormKind::Symbol(symbol)
@@ -535,14 +535,14 @@ impl Reader {
             FormKind::List(items) => {
                 let mut expanded = Vec::with_capacity(items.len());
                 for item in items {
-                    expanded.push(self.expand_syntax_quote_inner(item, gensyms, next_gensym_id)?);
+                    expanded.push(self.expand_syntax_quote_inner(item, gensyms)?);
                 }
                 FormKind::List(expanded)
             }
             FormKind::Vector(items) => {
                 let mut expanded = Vec::with_capacity(items.len());
                 for item in items {
-                    expanded.push(self.expand_syntax_quote_inner(item, gensyms, next_gensym_id)?);
+                    expanded.push(self.expand_syntax_quote_inner(item, gensyms)?);
                 }
                 FormKind::Vector(expanded)
             }
@@ -550,25 +550,23 @@ impl Reader {
                 let mut expanded = Vec::with_capacity(entries.len());
                 for (key, value) in entries {
                     expanded.push((
-                        self.expand_syntax_quote_inner(key, gensyms, next_gensym_id)?,
-                        self.expand_syntax_quote_inner(value, gensyms, next_gensym_id)?,
+                        self.expand_syntax_quote_inner(key, gensyms)?,
+                        self.expand_syntax_quote_inner(value, gensyms)?,
                     ));
                 }
                 FormKind::Map(expanded)
             }
-            FormKind::Quote(inner) => FormKind::Quote(Box::new(self.expand_syntax_quote_inner(
-                *inner,
-                gensyms,
-                next_gensym_id,
-            )?)),
-            FormKind::SyntaxQuote(inner) => FormKind::SyntaxQuote(Box::new(
-                self.expand_syntax_quote_inner(*inner, gensyms, next_gensym_id)?,
-            )),
+            FormKind::Quote(inner) => {
+                FormKind::Quote(Box::new(self.expand_syntax_quote_inner(*inner, gensyms)?))
+            }
+            FormKind::SyntaxQuote(inner) => {
+                FormKind::SyntaxQuote(Box::new(self.expand_syntax_quote_inner(*inner, gensyms)?))
+            }
             FormKind::Unquote(inner) => FormKind::Unquote(inner),
             FormKind::UnquoteSplicing(inner) => FormKind::UnquoteSplicing(inner),
             FormKind::TaggedLiteral { tag, value } => FormKind::TaggedLiteral {
                 tag,
-                value: Box::new(self.expand_syntax_quote_inner(*value, gensyms, next_gensym_id)?),
+                value: Box::new(self.expand_syntax_quote_inner(*value, gensyms)?),
             },
             other => other,
         };
@@ -609,7 +607,13 @@ impl Reader {
             FormKind::Symbol(symbol) => Ok(Form::new(
                 FormKind::Map(vec![(
                     Form::keyword(None, "tag", meta.clone()),
-                    Form::new(FormKind::Symbol(symbol), meta.clone()),
+                    Form::new(
+                        FormKind::Quote(Box::new(Form::new(
+                            FormKind::Symbol(symbol),
+                            meta.clone(),
+                        ))),
+                        meta.clone(),
+                    ),
                 )]),
                 meta,
             )),

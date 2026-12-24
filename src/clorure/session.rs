@@ -1,26 +1,41 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use crate::clorure::analyzer::{AnalyzerError, analyze};
+use crate::clorure::analyzer::analyze;
 use crate::clorure::ast::{AstNode, AstOp};
-use crate::clorure::backend::bytecode::{BytecodeProgram, SharedGlobals, Vm};
+use crate::clorure::backend::bytecode::{
+    BudgetScope, BytecodeProgram, SharedGlobals, Vm, VmError, VmLimits,
+};
+use crate::clorure::backend::rust_backend::{AotManifest, emit_with_manifest};
+use crate::clorure::backend::verify::verify_bytecode;
 use crate::clorure::bootstrap;
 use crate::clorure::compiler::{BackendTarget, CompiledArtifact, compile};
+use crate::clorure::core::{
+    CORE_MACROS_NS, CORE_MACROS_SOURCE_PATH, CORE_NS, CORE_SOURCE_PATH, embedded_namespace_source,
+};
 use crate::clorure::env::{AnalysisEnv, CompilerState, CompilerWarning};
-use crate::clorure::forms::{Form, FormKind, Symbol};
+use crate::clorure::error::{ClorureError, LoadError, LoadErrorKind};
+use crate::clorure::forms::{FormKind, Symbol};
+use crate::clorure::interop::rust::{Capability, HostAdapter, InteropRegistry};
 use crate::clorure::reader::{Reader, ReaderOptions};
-use crate::clorure::runtime::builtin::BuiltinRegistry;
+use crate::clorure::runtime::builtin::CallContext;
 use crate::clorure::runtime::value::{FnValue, Value};
 
+/// Function through which scripts call host adapters.
+const HOST_INVOKE: &str = "clorure.host/invoke";
+
 pub trait Loader: Send + Sync {
-    fn load_file(&self, path: &Path) -> Result<String, String>;
-    fn load_ns(&self, ns: &Symbol) -> Result<String, String>;
+    fn load_file(&self, path: &Path) -> Result<String, ClorureError>;
+    fn load_ns(&self, ns: &Symbol) -> Result<String, ClorureError>;
 }
 
-#[derive(Default)]
+/// Loader that searches an explicit list of root directories in order.
+///
+/// With no roots it serves only the embedded core namespaces and absolute file paths.
 pub struct FileSystemLoader {
     roots: Vec<PathBuf>,
 }
@@ -29,11 +44,33 @@ impl FileSystemLoader {
     pub fn with_roots(roots: Vec<PathBuf>) -> Self {
         Self { roots }
     }
+
+    /// Reads the first candidate that exists.
+    fn read_first(
+        candidates: impl IntoIterator<Item = PathBuf>,
+    ) -> Result<Option<String>, LoadError> {
+        for candidate in candidates {
+            match fs::read_to_string(&candidate) {
+                Ok(source) => return Ok(Some(source)),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(error) => {
+                    let target = candidate.display().to_string();
+                    let message = format!("cannot read '{target}': {error}");
+                    return Err(LoadError::new(LoadErrorKind::Io, target, message));
+                }
+            }
+        }
+        Ok(None)
+    }
 }
 
-fn validate_namespace_path(ns: &Symbol) -> Result<(PathBuf, &'static [&'static str]), String> {
+fn validate_namespace_path(ns: &Symbol) -> Result<(PathBuf, &'static [&'static str]), LoadError> {
     if ns.is_qualified() {
-        return Err(format!("invalid namespace name '{ns}'"));
+        return Err(LoadError::invalid_name(ns));
     }
     let raw = ns.name();
     let (base, extensions): (&str, &'static [&'static str]) =
@@ -43,7 +80,7 @@ fn validate_namespace_path(ns: &Symbol) -> Result<(PathBuf, &'static [&'static s
             (raw, &["cljs", "cljc", "clj"])
         };
     if base.is_empty() {
-        return Err(format!("invalid namespace name '{ns}'"));
+        return Err(LoadError::invalid_name(ns));
     }
     let mut rel_path = PathBuf::new();
     for segment in base.split('.') {
@@ -52,7 +89,7 @@ fn validate_namespace_path(ns: &Symbol) -> Result<(PathBuf, &'static [&'static s
             || segment == ".."
             || segment.contains(['/', '\\', ':', '\0'])
         {
-            return Err(format!("invalid namespace name '{ns}'"));
+            return Err(LoadError::invalid_name(ns));
         }
         rel_path.push(segment);
     }
@@ -61,60 +98,86 @@ fn validate_namespace_path(ns: &Symbol) -> Result<(PathBuf, &'static [&'static s
             .components()
             .all(|component| matches!(component, Component::Normal(_)))
     {
-        return Err(format!("invalid namespace name '{ns}'"));
+        return Err(LoadError::invalid_name(ns));
     }
     Ok((rel_path, extensions))
 }
 
 impl Loader for FileSystemLoader {
-    fn load_file(&self, path: &Path) -> Result<String, String> {
-        fs::read_to_string(path).map_err(|error| error.to_string())
+    fn load_file(&self, path: &Path) -> Result<String, ClorureError> {
+        let candidates = if path.is_absolute() {
+            vec![path.to_path_buf()]
+        } else {
+            self.roots.iter().map(|root| root.join(path)).collect()
+        };
+        Self::read_first(candidates)?.ok_or_else(|| {
+            let target = path.display().to_string();
+            let message = format!("source file '{target}' was not found");
+            LoadError::new(LoadErrorKind::NotFound, target, message).into()
+        })
     }
 
-    fn load_ns(&self, ns: &Symbol) -> Result<String, String> {
-        if let Some(source) = crate::clorure::core::embedded_namespace_source(ns) {
+    fn load_ns(&self, ns: &Symbol) -> Result<String, ClorureError> {
+        if let Some(source) = embedded_namespace_source(ns) {
             return Ok(source.to_string());
         }
-        let (stem_path, extensions) = validate_namespace_path(ns)?;
-        let stem = stem_path.to_string_lossy();
-        for ext in extensions {
-            let relative = format!("{stem}.{ext}");
-            if self.roots.is_empty() {
-                if let Ok(source) = fs::read_to_string(&relative) {
-                    return Ok(source);
-                }
-            } else {
-                for root in &self.roots {
-                    let candidate = root.join(&relative);
-                    if let Ok(source) = fs::read_to_string(&candidate) {
-                        return Ok(source);
-                    }
-                }
-            }
-        }
-        Err(format!("namespace source for '{ns}' was not found"))
+        let (stem, extensions) = validate_namespace_path(ns)?;
+        let candidates = extensions.iter().flat_map(|extension| {
+            let relative = format!("{}.{extension}", stem.to_string_lossy());
+            self.roots.iter().map(move |root| root.join(&relative))
+        });
+        Self::read_first(candidates)?.ok_or_else(|| {
+            let message = format!("namespace source for '{ns}' was not found");
+            LoadError::new(LoadErrorKind::NotFound, ns.to_string(), message).into()
+        })
     }
 }
 
 pub trait Evaluator: Send + Sync {
-    fn eval(&self, globals: &SharedGlobals, program: &BytecodeProgram) -> Result<Value, String>;
+    fn eval(
+        &self,
+        globals: &SharedGlobals,
+        program: &BytecodeProgram,
+    ) -> Result<Value, ClorureError>;
+
+    /// Limits that bound each session call as a whole, macro expansion included.
+    fn limits(&self) -> VmLimits {
+        VmLimits::default()
+    }
 }
 
-#[derive(Default)]
-pub struct VmEvaluator;
+/// Evaluator that verifies each program and runs it on the bytecode VM.
+#[derive(Debug, Clone, Default)]
+pub struct VmEvaluator {
+    limits: VmLimits,
+}
+
+impl VmEvaluator {
+    pub fn with_limits(limits: VmLimits) -> Self {
+        Self { limits }
+    }
+}
 
 impl Evaluator for VmEvaluator {
-    fn eval(&self, globals: &SharedGlobals, program: &BytecodeProgram) -> Result<Value, String> {
-        Vm::with_shared_globals(Arc::clone(globals))
-            .run(program)
-            .map_err(|error| error.to_string())
+    fn eval(
+        &self,
+        globals: &SharedGlobals,
+        program: &BytecodeProgram,
+    ) -> Result<Value, ClorureError> {
+        verify_bytecode(program).map_err(|error| VmError::runtime(error.to_string()))?;
+        Ok(Vm::with_shared_globals(Arc::clone(globals))
+            .with_limits(self.limits)
+            .run(program)?)
+    }
+
+    fn limits(&self) -> VmLimits {
+        self.limits
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvalOutcome {
     pub warnings: Vec<CompilerWarning>,
-    pub errors: Vec<String>,
     pub produced_vars: Vec<Symbol>,
     pub return_value: Option<Value>,
 }
@@ -126,48 +189,66 @@ pub struct AnalysisOutcome {
 }
 
 pub struct Session {
-    pub compiler_state: CompilerState,
-    pub runtime_state: HashMap<Symbol, Value>,
-    pub source_cache: HashMap<String, String>,
-    pub bytecode_cache: HashMap<String, BytecodeProgram>,
-    pub builtin_registry: BuiltinRegistry,
+    compiler_state: CompilerState,
+    source_cache: HashMap<String, String>,
+    bytecode_cache: HashMap<String, BytecodeProgram>,
     shared_globals: SharedGlobals,
     protocol_impls: Arc<Mutex<HashMap<(Symbol, String), Value>>>,
+    interop: Arc<Mutex<HostState>>,
     loading_namespaces: HashSet<Symbol>,
     loader: Arc<dyn Loader>,
     evaluator: Arc<dyn Evaluator>,
 }
 
+#[derive(Default)]
+struct HostState {
+    registry: InteropRegistry,
+    context: CallContext,
+}
+
 impl Default for Session {
+    /// Creates a session that can load only the embedded core namespaces and absolute file paths.
     fn default() -> Self {
-        Self::new(Arc::new(FileSystemLoader::default()), Arc::new(VmEvaluator))
+        Self::new(
+            Arc::new(FileSystemLoader::with_roots(Vec::new())),
+            Arc::new(VmEvaluator::default()),
+        )
     }
 }
 
 impl Session {
-    pub fn try_new(loader: Arc<dyn Loader>, evaluator: Arc<dyn Evaluator>) -> Result<Self, String> {
+    /// Creates a session. The core library loads outside the evaluator's limits.
+    pub fn try_new(
+        loader: Arc<dyn Loader>,
+        evaluator: Arc<dyn Evaluator>,
+    ) -> Result<Self, ClorureError> {
         let compiler_state = bootstrap::empty_state();
-        let runtime_state = bootstrap::bootstrap_runtime_state(&compiler_state);
+        let globals = bootstrap::bootstrap_runtime_state(&compiler_state);
         let mut session = Self {
-            shared_globals: Arc::new(Mutex::new(runtime_state.clone())),
-            protocol_impls: Arc::new(Mutex::new(HashMap::new())),
-            loading_namespaces: HashSet::new(),
-            runtime_state,
             compiler_state,
             source_cache: HashMap::new(),
             bytecode_cache: HashMap::new(),
-            builtin_registry: BuiltinRegistry::new(),
+            shared_globals: Arc::new(Mutex::new(globals)),
+            protocol_impls: Arc::new(Mutex::new(HashMap::new())),
+            interop: Arc::new(Mutex::new(HostState::default())),
+            loading_namespaces: HashSet::new(),
             loader,
-            evaluator,
+            evaluator: Arc::new(VmEvaluator::default()),
         };
-        session.load_ns(
-            &Symbol::parse(crate::clorure::core::CORE_NS),
-            AnalysisEnv::default(),
-        )?;
-        session.load_ns(
-            &Symbol::parse(crate::clorure::core::CORE_MACROS_NS),
-            AnalysisEnv::default(),
-        )?;
+        for ns in [CORE_NS, CORE_MACROS_NS] {
+            session.load_ns(&Symbol::parse(ns), AnalysisEnv::default())?;
+        }
+        let host_invoke = Symbol::parse(HOST_INVOKE);
+        let interop = Arc::clone(&session.interop);
+        session.bind_global(
+            host_invoke.clone(),
+            Value::Fn(FnValue::native(
+                Some(host_invoke),
+                usize::MAX,
+                move |args| invoke_host(&interop, args),
+            )),
+        );
+        session.evaluator = evaluator;
         Ok(session)
     }
 
@@ -176,28 +257,86 @@ impl Session {
             .expect("clrs.core and clrs.core$macros should bootstrap into the session")
     }
 
-    pub fn bind_global(&mut self, symbol: Symbol, value: Value) {
-        self.runtime_state.insert(symbol.clone(), value.clone());
-        self.compiler_state
-            .register_var(symbol.clone(), value.clone());
+    pub fn compiler_state(&self) -> &CompilerState {
+        &self.compiler_state
+    }
+
+    /// Returns the current value of a global.
+    pub fn global(&self, symbol: &Symbol) -> Option<Value> {
         self.shared_globals
             .lock()
             .expect("globals mutex should not be poisoned")
+            .get(symbol)
+            .cloned()
+    }
+
+    /// Returns the loaded sources keyed by namespace name or file path.
+    pub fn source_cache(&self) -> &HashMap<String, String> {
+        &self.source_cache
+    }
+
+    /// Returns the evaluated programs keyed by source identity and position.
+    pub fn bytecode_cache(&self) -> &HashMap<String, BytecodeProgram> {
+        &self.bytecode_cache
+    }
+
+    pub fn bind_global(&mut self, symbol: Symbol, value: Value) {
+        self.compiler_state
+            .register_var(symbol.clone(), value.clone());
+        let _replaced = self
+            .shared_globals
+            .lock()
+            .expect("globals mutex should not be poisoned")
             .insert(symbol, value);
+    }
+
+    /// Binds a host adapter to a global, which scripts pass to `clorure.host/invoke`.
+    pub fn bind_host_adapter(&mut self, symbol: Symbol, adapter: Arc<dyn HostAdapter>) {
+        let handle = lock_host(&self.interop).registry.register_adapter(adapter);
+        self.bind_global(symbol, handle);
+    }
+
+    /// Lets scripts call host adapters that need the capability.
+    pub fn grant_capability(&mut self, capability: Capability) {
+        lock_host(&self.interop)
+            .context
+            .capabilities
+            .insert(capability);
+    }
+
+    pub fn revoke_capability(&mut self, capability: Capability) {
+        lock_host(&self.interop)
+            .context
+            .capabilities
+            .remove(&capability);
+    }
+
+    /// Emits Rust registration scaffolding for each top-level form without evaluating it.
+    pub fn emit_rust(
+        &mut self,
+        source: &str,
+        env: AnalysisEnv,
+        manifest: &AotManifest,
+    ) -> Result<Vec<String>, ClorureError> {
+        let analysis = self.analyze_str(source, env)?;
+        Ok(analysis
+            .asts
+            .iter()
+            .map(|ast| emit_with_manifest(ast, manifest))
+            .collect())
     }
 
     pub fn analyze_str(
         &mut self,
         source: &str,
         env: AnalysisEnv,
-    ) -> Result<AnalysisOutcome, AnalyzerError> {
+    ) -> Result<AnalysisOutcome, ClorureError> {
+        let _budget = BudgetScope::enter(self.evaluator.limits());
         let mut current_env = env;
         let mut reader = Reader::with_options(source, reader_options(&current_env));
         let mut asts = Vec::new();
         let base_warning_len = self.compiler_state.warnings.len();
-        while let Some(form) = reader.read_form().map_err(|error| {
-            AnalyzerError::new(error.message, Form::new(FormKind::Nil, error.meta))
-        })? {
+        while let Some(form) = reader.read_form()? {
             let ast = analyze(form, &mut self.compiler_state, current_env.clone())?;
             if ast.op == AstOp::Ns
                 && let Some(Value::Symbol(ns)) = ast.attrs.get("ns")
@@ -211,16 +350,20 @@ impl Session {
         Ok(AnalysisOutcome { warnings, asts })
     }
 
-    pub fn eval_str(&mut self, source: &str, env: AnalysisEnv) -> Result<EvalOutcome, String> {
+    pub fn eval_str(
+        &mut self,
+        source: &str,
+        env: AnalysisEnv,
+    ) -> Result<EvalOutcome, ClorureError> {
+        let _budget = BudgetScope::enter(self.evaluator.limits());
         let mut current_env = env;
         let mut reader = Reader::with_options(source, reader_options(&current_env));
         let mut produced_vars = Vec::new();
         let mut return_value = None;
         let base_warning_len = self.compiler_state.warnings.len();
 
-        while let Some(form) = reader.read_form().map_err(|error| error.to_string())? {
-            let ast = analyze(form, &mut self.compiler_state, current_env.clone())
-                .map_err(|error| error.to_string())?;
+        while let Some(form) = reader.read_form()? {
+            let ast = analyze(form, &mut self.compiler_state, current_env.clone())?;
             let CompiledArtifact::Bytecode(program) = compile(&ast, BackendTarget::Bytecode) else {
                 unreachable!();
             };
@@ -263,7 +406,7 @@ impl Session {
                     .cloned()
                     .unwrap_or_else(|| evaluated.clone());
                 self.bind_global(symbol.clone(), var_value.clone());
-                if symbol.namespace() == Some(crate::clorure::core::CORE_NS) {
+                if symbol.namespace() == Some(CORE_NS) {
                     self.bind_global(Symbol::parse(symbol.name()), var_value);
                 }
             }
@@ -285,13 +428,16 @@ impl Session {
 
         Ok(EvalOutcome {
             warnings: self.compiler_state.warnings[base_warning_len..].to_vec(),
-            errors: Vec::new(),
             produced_vars,
             return_value,
         })
     }
 
-    pub fn load_file(&mut self, path: &Path, mut env: AnalysisEnv) -> Result<EvalOutcome, String> {
+    pub fn load_file(
+        &mut self,
+        path: &Path,
+        mut env: AnalysisEnv,
+    ) -> Result<EvalOutcome, ClorureError> {
         let source = self.loader.load_file(path)?;
         self.source_cache
             .insert(path.display().to_string(), source.clone());
@@ -299,10 +445,11 @@ impl Session {
         self.eval_str(&source, env)
     }
 
-    pub fn load_ns(&mut self, ns: &Symbol, env: AnalysisEnv) -> Result<EvalOutcome, String> {
+    pub fn load_ns(&mut self, ns: &Symbol, env: AnalysisEnv) -> Result<EvalOutcome, ClorureError> {
         if !self.loading_namespaces.insert(ns.clone()) {
-            return Err(format!("circular namespace require detected for '{ns}'"));
+            return Err(LoadError::circular(ns).into());
         }
+        let _budget = BudgetScope::enter(self.evaluator.limits());
         let result = (|| {
             let source = self.loader.load_ns(ns)?;
             self.source_cache.insert(ns.to_string(), source.clone());
@@ -310,12 +457,8 @@ impl Session {
             let mut ns_env = env.with_ns(ns.clone());
             if ns_env.file.is_none() {
                 ns_env.file = match ns.to_string().as_str() {
-                    crate::clorure::core::CORE_NS | "clorure.core" => {
-                        Some(crate::clorure::core::CORE_SOURCE_PATH.to_string())
-                    }
-                    crate::clorure::core::CORE_MACROS_NS => {
-                        Some(crate::clorure::core::CORE_MACROS_SOURCE_PATH.to_string())
-                    }
+                    CORE_NS | "clorure.core" => Some(CORE_SOURCE_PATH.to_string()),
+                    CORE_MACROS_NS => Some(CORE_MACROS_SOURCE_PATH.to_string()),
                     _ => None,
                 };
             }
@@ -325,9 +468,13 @@ impl Session {
         result
     }
 
-    fn preload_required_namespaces(&mut self, source: &str, ns: &Symbol) -> Result<(), String> {
+    fn preload_required_namespaces(
+        &mut self,
+        source: &str,
+        ns: &Symbol,
+    ) -> Result<(), ClorureError> {
         let mut reader = Reader::with_options(source, ReaderOptions::default());
-        let Some(first) = reader.read_form().map_err(|error| error.to_string())? else {
+        let Some(first) = reader.read_form()? else {
             return Ok(());
         };
         let is_ns_form = matches!(
@@ -341,36 +488,30 @@ impl Session {
         if !is_ns_form {
             return Ok(());
         }
-        let _ = analyze(first, &mut self.compiler_state, AnalysisEnv::default())
-            .map_err(|error| error.to_string())?;
+        let _ = analyze(first, &mut self.compiler_state, AnalysisEnv::default())?;
         let Some(analysis) = self.compiler_state.namespace_analysis(ns).cloned() else {
             return Ok(());
         };
 
-        for required in analysis.requires.into_values() {
-            if required != *ns && self.loading_namespaces.contains(&required) {
-                return Err(format!(
-                    "circular namespace require detected for '{required}'"
-                ));
+        for required in analysis
+            .requires
+            .into_values()
+            .chain(analysis.require_macros.into_values())
+        {
+            if required == *ns {
+                continue;
             }
-            if required != *ns && !self.source_cache.contains_key(&required.to_string()) {
-                let _ = self.load_ns(&required, AnalysisEnv::default())?;
+            if self.loading_namespaces.contains(&required) {
+                return Err(LoadError::circular(&required).into());
             }
-        }
-        for required in analysis.require_macros.into_values() {
-            if required != *ns && self.loading_namespaces.contains(&required) {
-                return Err(format!(
-                    "circular namespace require detected for '{required}'"
-                ));
-            }
-            if required != *ns && !self.source_cache.contains_key(&required.to_string()) {
-                let _ = self.load_ns(&required, AnalysisEnv::default())?;
+            if !self.source_cache.contains_key(&required.to_string()) {
+                self.load_ns(&required, AnalysisEnv::default())?;
             }
         }
         Ok(())
     }
 
-    fn apply_special_runtime_effects(&mut self, ast: &AstNode) -> Result<(), String> {
+    fn apply_special_runtime_effects(&mut self, ast: &AstNode) -> Result<(), ClorureError> {
         match ast.op {
             AstOp::DefProtocol => self.install_protocol_dispatch(ast),
             AstOp::ExtendType => self.install_protocol_extension(ast),
@@ -378,7 +519,7 @@ impl Session {
         }
     }
 
-    fn install_protocol_dispatch(&mut self, ast: &AstNode) -> Result<(), String> {
+    fn install_protocol_dispatch(&mut self, ast: &AstNode) -> Result<(), ClorureError> {
         let methods = match ast.attrs.get("methods") {
             Some(Value::Vector(vector)) => vector.items.as_ref().clone(),
             _ => return Ok(()),
@@ -391,36 +532,37 @@ impl Session {
             let method_symbol = symbol.symbol.clone();
             let registry = Arc::clone(&self.protocol_impls);
             let dispatch_symbol = method_symbol.clone();
-            let dispatch = Value::Fn(FnValue {
-                name: Some(method_symbol.clone()),
-                arity: usize::MAX,
-                func: Arc::new(move |args| {
-                    let Some(target) = args.first() else {
-                        return Err(format!(
-                            "protocol method '{}' expects at least one argument",
-                            dispatch_symbol
-                        ));
-                    };
-                    let type_tag = protocol_type_tag(target);
-                    let implementation = registry
-                        .lock()
-                        .expect("protocol registry mutex should not be poisoned")
-                        .get(&(dispatch_symbol.clone(), type_tag))
-                        .cloned()
-                        .ok_or_else(|| {
-                            format!("no protocol implementation for '{}'", dispatch_symbol)
-                        })?;
-                    implementation.invoke(args)
-                }),
-                meta: None,
-            });
+            let dispatch = move |args: &[Value]| {
+                let Some(target) = args.first() else {
+                    return Err(ClorureError::runtime(format!(
+                        "protocol method '{dispatch_symbol}' expects at least one argument"
+                    )));
+                };
+                let type_tag = protocol_type_tag(target);
+                let implementation = registry
+                    .lock()
+                    .expect("protocol registry mutex should not be poisoned")
+                    .get(&(dispatch_symbol.clone(), type_tag))
+                    .cloned()
+                    .ok_or_else(|| {
+                        ClorureError::runtime(format!(
+                            "no protocol implementation for '{dispatch_symbol}'"
+                        ))
+                    })?;
+                implementation.invoke(args)
+            };
+            let dispatch = Value::Fn(FnValue::native(
+                Some(method_symbol.clone()),
+                usize::MAX,
+                dispatch,
+            ));
             self.bind_global(method_symbol, dispatch);
         }
 
         Ok(())
     }
 
-    fn install_protocol_extension(&mut self, ast: &AstNode) -> Result<(), String> {
+    fn install_protocol_extension(&mut self, ast: &AstNode) -> Result<(), ClorureError> {
         let target_type = match ast.attrs.get("target_type") {
             Some(Value::Symbol(symbol)) => symbol.symbol.name().to_ascii_lowercase(),
             _ => return Ok(()),
@@ -450,6 +592,33 @@ impl Session {
 
         Ok(())
     }
+}
+
+fn lock_host(interop: &Mutex<HostState>) -> std::sync::MutexGuard<'_, HostState> {
+    interop
+        .lock()
+        .expect("interop mutex should not be poisoned")
+}
+
+/// Implements `(clorure.host/invoke handle 'method arg ...)`.
+fn invoke_host(interop: &Mutex<HostState>, args: &[Value]) -> Result<Value, ClorureError> {
+    let [
+        Value::OpaqueHandle(handle),
+        Value::Symbol(method),
+        args @ ..,
+    ] = args
+    else {
+        return Err(ClorureError::runtime(format!(
+            "{HOST_INVOKE} expects a host handle, a method symbol, and arguments"
+        )));
+    };
+    // The lock is released before the adapter runs, so that adapters may call back into scripts.
+    let (adapter, context) = {
+        let host = lock_host(interop);
+        let adapter = host.registry.authorize(*handle, &host.context)?;
+        (adapter, host.context.clone())
+    };
+    adapter.invoke_method(&method.symbol, args, &context)
 }
 
 fn reader_options(env: &AnalysisEnv) -> ReaderOptions {

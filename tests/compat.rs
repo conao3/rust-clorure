@@ -1,11 +1,11 @@
-use rust_clorure::clorure::core::{
+use clorure::core::{
     CompatibilityPhase, ImplementationStatus, default_call_context, feature_matrix, install_phase1,
     is_compat_branch_supported, phase_for,
 };
-use rust_clorure::clorure::forms::Symbol;
-use rust_clorure::clorure::reader::read_all;
-use rust_clorure::clorure::runtime::builtin::BuiltinRegistry;
-use rust_clorure::clorure::runtime::value::Value;
+use clorure::forms::Symbol;
+use clorure::reader::read_all;
+use clorure::runtime::builtin::BuiltinRegistry;
+use clorure::runtime::value::Value;
 
 #[test]
 fn compatibility_matrix_exposes_phase_progression() {
@@ -168,8 +168,5 @@ fn phase1_core_builtins_cover_basic_seq_workflows() {
 #[test]
 fn reader_conditionals_keep_clorure_branch_first_class() {
     let forms = read_all("#?(:clorure 1 :cljs 2 :clj 3)").unwrap();
-    assert_eq!(
-        forms[0].value,
-        rust_clorure::clorure::forms::FormKind::Int(1)
-    );
+    assert_eq!(forms[0].value, clorure::forms::FormKind::Int(1));
 }

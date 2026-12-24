@@ -1,13 +1,16 @@
+mod common;
+
 use std::fs;
 use std::sync::Arc;
 
-use rust_clorure::clorure::analyzer::analyze;
-use rust_clorure::clorure::aot::{AotManifest, emit_with_manifest};
-use rust_clorure::clorure::env::{AnalysisEnv, CompilerState};
-use rust_clorure::clorure::forms::Symbol;
-use rust_clorure::clorure::repl;
-use rust_clorure::clorure::runtime::value::{FnValue, Value};
-use rust_clorure::clorure::session::Session;
+use clorure::analyzer::analyze;
+use clorure::aot::{AotManifest, emit_with_manifest};
+use clorure::env::{AnalysisEnv, CompilerState};
+use clorure::forms::Symbol;
+use clorure::repl;
+use clorure::runtime::value::{FnValue, Value};
+use clorure::session::Session;
+use common::UniqueTempDir;
 
 #[test]
 fn repl_eval_and_analyze_return_incremental_results() {
@@ -18,47 +21,43 @@ fn repl_eval_and_analyze_return_incremental_results() {
 
     let outcome = repl::eval_str(&mut session, "(def answer 42)", AnalysisEnv::default()).unwrap();
     assert_eq!(outcome.produced_vars, vec![Symbol::parse("user/answer")]);
-    assert!(
-        session
-            .runtime_state
-            .contains_key(&Symbol::parse("user/answer"))
-    );
+    assert!(session.global(&Symbol::parse("user/answer")).is_some());
 
     let plus = repl::eval_str(&mut session, "(+ 1 2)", AnalysisEnv::default()).unwrap();
     assert_eq!(
         plus.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::Int(3))
+        Some(clorure::runtime::value::Value::Int(3))
     );
 
     let qualified =
         repl::eval_str(&mut session, "(clrs.core/+ 3 4)", AnalysisEnv::default()).unwrap();
     assert_eq!(
         qualified.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::Int(7))
+        Some(clorure::runtime::value::Value::Int(7))
     );
 
     let when = repl::eval_str(&mut session, "(when true 9)", AnalysisEnv::default()).unwrap();
     assert_eq!(
         when.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::Int(9))
+        Some(clorure::runtime::value::Value::Int(9))
     );
 
     let inc = repl::eval_str(&mut session, "(inc 9)", AnalysisEnv::default()).unwrap();
     assert_eq!(
         inc.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::Int(10))
+        Some(clorure::runtime::value::Value::Int(10))
     );
 
     let dec = repl::eval_str(&mut session, "(dec 9)", AnalysisEnv::default()).unwrap();
     assert_eq!(
         dec.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::Int(8))
+        Some(clorure::runtime::value::Value::Int(8))
     );
 
     let empty = repl::eval_str(&mut session, "(empty? (vector))", AnalysisEnv::default()).unwrap();
     assert_eq!(
         empty.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::Bool(true))
+        Some(clorure::runtime::value::Value::Bool(true))
     );
 
     let second = repl::eval_str(
@@ -69,7 +68,7 @@ fn repl_eval_and_analyze_return_incremental_results() {
     .unwrap();
     assert_eq!(
         second.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::Int(2))
+        Some(clorure::runtime::value::Value::Int(2))
     );
 
     let third = repl::eval_str(
@@ -80,13 +79,13 @@ fn repl_eval_and_analyze_return_incremental_results() {
     .unwrap();
     assert_eq!(
         third.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::Int(3))
+        Some(clorure::runtime::value::Value::Int(3))
     );
 
     let zero = repl::eval_str(&mut session, "(zero? 0)", AnalysisEnv::default()).unwrap();
     assert_eq!(
         zero.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::Bool(true))
+        Some(clorure::runtime::value::Value::Bool(true))
     );
 
     let conj = repl::eval_str(
@@ -97,10 +96,10 @@ fn repl_eval_and_analyze_return_incremental_results() {
     .unwrap();
     assert_eq!(
         conj.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::vector(vec![
-            rust_clorure::clorure::runtime::value::Value::Int(1),
-            rust_clorure::clorure::runtime::value::Value::Int(2),
-            rust_clorure::clorure::runtime::value::Value::Int(3),
+        Some(clorure::runtime::value::Value::vector(vec![
+            clorure::runtime::value::Value::Int(1),
+            clorure::runtime::value::Value::Int(2),
+            clorure::runtime::value::Value::Int(3),
         ]))
     );
 
@@ -112,27 +111,27 @@ fn repl_eval_and_analyze_return_incremental_results() {
     .unwrap();
     assert_eq!(
         nth.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::Int(6))
+        Some(clorure::runtime::value::Value::Int(6))
     );
 
     let boolean = repl::eval_str(&mut session, "(boolean nil)", AnalysisEnv::default()).unwrap();
     assert_eq!(
         boolean.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::Bool(false))
+        Some(clorure::runtime::value::Value::Bool(false))
     );
 
     let some = repl::eval_str(&mut session, "(some? 1)", AnalysisEnv::default()).unwrap();
     assert_eq!(
         some.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::Bool(true))
+        Some(clorure::runtime::value::Value::Bool(true))
     );
 
     let seq = repl::eval_str(&mut session, "(seq (vector 4 5))", AnalysisEnv::default()).unwrap();
     assert_eq!(
         seq.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::list(vec![
-            rust_clorure::clorure::runtime::value::Value::Int(4),
-            rust_clorure::clorure::runtime::value::Value::Int(5),
+        Some(clorure::runtime::value::Value::list(vec![
+            clorure::runtime::value::Value::Int(4),
+            clorure::runtime::value::Value::Int(5),
         ]))
     );
 
@@ -140,14 +139,14 @@ fn repl_eval_and_analyze_return_incremental_results() {
         repl::eval_str(&mut session, "(empty (vector 4 5))", AnalysisEnv::default()).unwrap();
     assert_eq!(
         empty.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::vector(vec![]))
+        Some(clorure::runtime::value::Value::vector(vec![]))
     );
 
     let apply =
         repl::eval_str(&mut session, "(apply + (list 3 4))", AnalysisEnv::default()).unwrap();
     assert_eq!(
         apply.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::Int(7))
+        Some(clorure::runtime::value::Value::Int(7))
     );
 
     let concat = repl::eval_str(
@@ -158,11 +157,11 @@ fn repl_eval_and_analyze_return_incremental_results() {
     .unwrap();
     assert_eq!(
         concat.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::list(vec![
-            rust_clorure::clorure::runtime::value::Value::Int(1),
-            rust_clorure::clorure::runtime::value::Value::Int(2),
-            rust_clorure::clorure::runtime::value::Value::Int(3),
-            rust_clorure::clorure::runtime::value::Value::Int(4),
+        Some(clorure::runtime::value::Value::list(vec![
+            clorure::runtime::value::Value::Int(1),
+            clorure::runtime::value::Value::Int(2),
+            clorure::runtime::value::Value::Int(3),
+            clorure::runtime::value::Value::Int(4),
         ]))
     );
 
@@ -170,41 +169,41 @@ fn repl_eval_and_analyze_return_incremental_results() {
         repl::eval_str(&mut session, "(when-not false 12)", AnalysisEnv::default()).unwrap();
     assert_eq!(
         when_not.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::Int(12))
+        Some(clorure::runtime::value::Value::Int(12))
     );
 
     let if_not =
         repl::eval_str(&mut session, "(if-not false 1 2)", AnalysisEnv::default()).unwrap();
     assert_eq!(
         if_not.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::Int(1))
+        Some(clorure::runtime::value::Value::Int(1))
     );
 
     let thread_first =
         repl::eval_str(&mut session, "(-> 1 inc inc)", AnalysisEnv::default()).unwrap();
     assert_eq!(
         thread_first.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::Int(3))
+        Some(clorure::runtime::value::Value::Int(3))
     );
 
     let thread_last =
         repl::eval_str(&mut session, "(->> 1 (+ 2) (+ 3))", AnalysisEnv::default()).unwrap();
     assert_eq!(
         thread_last.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::Int(6))
+        Some(clorure::runtime::value::Value::Int(6))
     );
 
     let and_value = repl::eval_str(&mut session, "(and true 1 2)", AnalysisEnv::default()).unwrap();
     assert_eq!(
         and_value.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::Int(2))
+        Some(clorure::runtime::value::Value::Int(2))
     );
 
     let or_value =
         repl::eval_str(&mut session, "(or nil false 9)", AnalysisEnv::default()).unwrap();
     assert_eq!(
         or_value.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::Int(9))
+        Some(clorure::runtime::value::Value::Int(9))
     );
 
     let cond_value = repl::eval_str(
@@ -215,7 +214,7 @@ fn repl_eval_and_analyze_return_incremental_results() {
     .unwrap();
     assert_eq!(
         cond_value.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::Int(3))
+        Some(clorure::runtime::value::Value::Int(3))
     );
 
     let when_let = repl::eval_str(
@@ -226,7 +225,7 @@ fn repl_eval_and_analyze_return_incremental_results() {
     .unwrap();
     assert_eq!(
         when_let.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::Int(6))
+        Some(clorure::runtime::value::Value::Int(6))
     );
 
     let defn_call = repl::eval_str(
@@ -237,7 +236,7 @@ fn repl_eval_and_analyze_return_incremental_results() {
     .unwrap();
     assert_eq!(
         defn_call.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::Int(5))
+        Some(clorure::runtime::value::Value::Int(5))
     );
 
     let multi_arity_fn = repl::eval_str(
@@ -248,7 +247,7 @@ fn repl_eval_and_analyze_return_incremental_results() {
     .unwrap();
     assert_eq!(
         multi_arity_fn.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::Int(5))
+        Some(clorure::runtime::value::Value::Int(5))
     );
 
     let variadic_fn = repl::eval_str(
@@ -259,7 +258,7 @@ fn repl_eval_and_analyze_return_incremental_results() {
     .unwrap();
     assert_eq!(
         variadic_fn.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::Int(3))
+        Some(clorure::runtime::value::Value::Int(3))
     );
 
     let metadata = repl::eval_str(
@@ -270,14 +269,10 @@ fn repl_eval_and_analyze_return_incremental_results() {
     .unwrap();
     assert_eq!(
         metadata.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::map(vec![(
-            rust_clorure::clorure::runtime::value::Value::Keyword(
-                rust_clorure::clorure::forms::Keyword::parse(":tag"),
-            ),
-            rust_clorure::clorure::runtime::value::Value::Keyword(
-                rust_clorure::clorure::forms::Keyword::parse(":numbers"),
-            ),
-        )]))
+        Some(clorure::runtime::value::Value::map(vec![(
+            clorure::runtime::value::Value::Keyword(clorure::forms::Keyword::parse(":tag"),),
+            clorure::runtime::value::Value::Keyword(clorure::forms::Keyword::parse(":numbers"),),
+        )]).unwrap())
     );
 
     let metadata_reader = repl::eval_str(
@@ -288,14 +283,13 @@ fn repl_eval_and_analyze_return_incremental_results() {
     .unwrap();
     assert_eq!(
         metadata_reader.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::map(vec![(
-            rust_clorure::clorure::runtime::value::Value::Keyword(
-                rust_clorure::clorure::forms::Keyword::parse(":tag"),
-            ),
-            rust_clorure::clorure::runtime::value::Value::Keyword(
-                rust_clorure::clorure::forms::Keyword::parse(":reader"),
-            ),
-        )]))
+        Some(
+            clorure::runtime::value::Value::map(vec![(
+                clorure::runtime::value::Value::Keyword(clorure::forms::Keyword::parse(":tag"),),
+                clorure::runtime::value::Value::Keyword(clorure::forms::Keyword::parse(":reader"),),
+            )])
+            .unwrap()
+        )
     );
 
     let caught = repl::eval_str(
@@ -306,7 +300,7 @@ fn repl_eval_and_analyze_return_incremental_results() {
     .unwrap();
     assert_eq!(
         caught.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::Int(99))
+        Some(clorure::runtime::value::Value::Int(99))
     );
 
     let finally_side_effect = repl::eval_str(
@@ -317,7 +311,7 @@ fn repl_eval_and_analyze_return_incremental_results() {
     .unwrap();
     assert_eq!(
         finally_side_effect.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::Int(2))
+        Some(clorure::runtime::value::Value::Int(2))
     );
 
     let catch_finally = repl::eval_str(
@@ -328,7 +322,7 @@ fn repl_eval_and_analyze_return_incremental_results() {
     .unwrap();
     assert_eq!(
         catch_finally.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::Int(99))
+        Some(clorure::runtime::value::Value::Int(99))
     );
 
     let protocol = repl::eval_str(
@@ -339,11 +333,11 @@ fn repl_eval_and_analyze_return_incremental_results() {
     .unwrap();
     assert_eq!(
         protocol.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::Nil)
+        Some(clorure::runtime::value::Value::Nil)
     );
-    assert_eq!(session.compiler_state.protocol_definitions.len(), 1);
+    assert_eq!(session.compiler_state().protocol_definitions.len(), 1);
     assert_eq!(
-        session.compiler_state.protocol_definitions[0].name,
+        session.compiler_state().protocol_definitions[0].name,
         Symbol::parse("demo.core/Greeter")
     );
 
@@ -355,7 +349,7 @@ fn repl_eval_and_analyze_return_incremental_results() {
     .unwrap();
     assert_eq!(
         protocol_dispatch.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::Int(3))
+        Some(clorure::runtime::value::Value::Int(3))
     );
 
     let multi_arity_defn = repl::eval_str(
@@ -366,7 +360,7 @@ fn repl_eval_and_analyze_return_incremental_results() {
     .unwrap();
     assert_eq!(
         multi_arity_defn.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::Int(9))
+        Some(clorure::runtime::value::Value::Int(9))
     );
 
     let variadic_defn = repl::eval_str(
@@ -377,7 +371,7 @@ fn repl_eval_and_analyze_return_incremental_results() {
     .unwrap();
     assert_eq!(
         variadic_defn.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::Int(2))
+        Some(clorure::runtime::value::Value::Int(2))
     );
 
     let variadic_multi = repl::eval_str(
@@ -388,7 +382,7 @@ fn repl_eval_and_analyze_return_incremental_results() {
     .unwrap();
     assert_eq!(
         variadic_multi.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::Int(2))
+        Some(clorure::runtime::value::Value::Int(2))
     );
 
     let exact_over_variadic = repl::eval_str(
@@ -399,7 +393,7 @@ fn repl_eval_and_analyze_return_incremental_results() {
     .unwrap();
     assert_eq!(
         exact_over_variadic.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::Int(99))
+        Some(clorure::runtime::value::Value::Int(99))
     );
 
     let apply_variadic = repl::eval_str(
@@ -410,7 +404,7 @@ fn repl_eval_and_analyze_return_incremental_results() {
     .unwrap();
     assert_eq!(
         apply_variadic.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::Int(3))
+        Some(clorure::runtime::value::Value::Int(3))
     );
 
     let complement = repl::eval_str(
@@ -421,7 +415,7 @@ fn repl_eval_and_analyze_return_incremental_results() {
     .unwrap();
     assert_eq!(
         complement.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::Bool(true))
+        Some(clorure::runtime::value::Value::Bool(true))
     );
 
     let partial = repl::eval_str(
@@ -432,63 +426,36 @@ fn repl_eval_and_analyze_return_incremental_results() {
     .unwrap();
     assert_eq!(
         partial.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::Int(2))
+        Some(clorure::runtime::value::Value::Int(2))
     );
 
     let comp = repl::eval_str(&mut session, "((comp inc inc) 3)", AnalysisEnv::default()).unwrap();
     assert_eq!(
         comp.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::Int(5))
+        Some(clorure::runtime::value::Value::Int(5))
     );
 
     session.bind_global(
         Symbol::parse("clrs.core/+"),
-        Value::Fn(FnValue {
-            name: Some(Symbol::parse("clrs.core/+")),
-            arity: 2,
-            func: Arc::new(|_| Ok(Value::Int(99))),
-            meta: None,
-        }),
+        Value::Fn(FnValue::native(
+            Some(Symbol::parse("clrs.core/+")),
+            2,
+            |_| Ok(Value::Int(99)),
+        )),
     );
     let rebound = repl::eval_str(&mut session, "(inc 1)", AnalysisEnv::default()).unwrap();
     assert_eq!(rebound.return_value, Some(Value::Int(99)));
 }
 
-struct UniqueTempDir(std::path::PathBuf);
-
-impl UniqueTempDir {
-    fn new(prefix: &str) -> Self {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static SEQ: AtomicUsize = AtomicUsize::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "rust-clorure-{prefix}-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::SeqCst)
-        ));
-        fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-
-    fn path(&self) -> &std::path::Path {
-        &self.0
-    }
-}
-
-impl Drop for UniqueTempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 #[test]
 fn session_loads_files_and_namespaces() {
-    use rust_clorure::clorure::session::{FileSystemLoader, VmEvaluator};
+    use clorure::session::{FileSystemLoader, VmEvaluator};
 
     let temp_dir = UniqueTempDir::new("ns");
     let temp_root = temp_dir.path().to_path_buf();
     let mut session = Session::new(
         Arc::new(FileSystemLoader::with_roots(vec![temp_root.clone()])),
-        Arc::new(VmEvaluator),
+        Arc::new(VmEvaluator::default()),
     );
     fs::create_dir_all(temp_root.join("demo")).unwrap();
     let file_path = temp_root.join("example.clj");
@@ -584,7 +551,7 @@ fn session_loads_files_and_namespaces() {
     .unwrap();
     assert_eq!(
         helper_eval.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::Int(11))
+        Some(clorure::runtime::value::Value::Int(11))
     );
     let app_outcome = session
         .load_ns(&Symbol::parse("demo.app"), AnalysisEnv::default())
@@ -595,28 +562,20 @@ fn session_loads_files_and_namespaces() {
             .contains(&Symbol::parse("demo.app/via-alias"))
     );
     assert_eq!(
-        session
-            .runtime_state
-            .get(&Symbol::parse("demo.app/via-alias")),
-        Some(&rust_clorure::clorure::runtime::value::Value::Int(13))
+        session.global(&Symbol::parse("demo.app/via-alias")),
+        Some(clorure::runtime::value::Value::Int(13))
     );
     assert_eq!(
-        session
-            .runtime_state
-            .get(&Symbol::parse("demo.app/via-refer")),
-        Some(&rust_clorure::clorure::runtime::value::Value::Int(21))
+        session.global(&Symbol::parse("demo.app/via-refer")),
+        Some(clorure::runtime::value::Value::Int(21))
     );
     assert_eq!(
-        session
-            .runtime_state
-            .get(&Symbol::parse("demo.app/via-macro")),
-        Some(&rust_clorure::clorure::runtime::value::Value::Int(34))
+        session.global(&Symbol::parse("demo.app/via-macro")),
+        Some(clorure::runtime::value::Value::Int(34))
     );
     assert_eq!(
-        session
-            .runtime_state
-            .get(&Symbol::parse("demo.app/via-source-macro")),
-        Some(&rust_clorure::clorure::runtime::value::Value::Int(55))
+        session.global(&Symbol::parse("demo.app/via-source-macro")),
+        Some(clorure::runtime::value::Value::Int(55))
     );
     let helper_alias_eval = repl::eval_str(
         &mut session,
@@ -626,7 +585,7 @@ fn session_loads_files_and_namespaces() {
     .unwrap();
     assert_eq!(
         helper_alias_eval.return_value,
-        Some(rust_clorure::clorure::runtime::value::Value::Int(15))
+        Some(clorure::runtime::value::Value::Int(15))
     );
     let rename_outcome = session
         .load_ns(&Symbol::parse("demo.rename-app"), AnalysisEnv::default())
@@ -637,16 +596,12 @@ fn session_loads_files_and_namespaces() {
             .contains(&Symbol::parse("demo.rename-app/via-rename"))
     );
     assert_eq!(
-        session
-            .runtime_state
-            .get(&Symbol::parse("demo.rename-app/via-rename")),
-        Some(&rust_clorure::clorure::runtime::value::Value::Int(21))
+        session.global(&Symbol::parse("demo.rename-app/via-rename")),
+        Some(clorure::runtime::value::Value::Int(21))
     );
     assert_eq!(
-        session
-            .runtime_state
-            .get(&Symbol::parse("demo.rename-app/via-rename-macro")),
-        Some(&rust_clorure::clorure::runtime::value::Value::Int(89))
+        session.global(&Symbol::parse("demo.rename-app/via-rename-macro")),
+        Some(clorure::runtime::value::Value::Int(89))
     );
     let all_outcome = session
         .load_ns(&Symbol::parse("demo.all"), AnalysisEnv::default())
@@ -657,16 +612,12 @@ fn session_loads_files_and_namespaces() {
             .contains(&Symbol::parse("demo.all/via-all"))
     );
     assert_eq!(
-        session
-            .runtime_state
-            .get(&Symbol::parse("demo.all/via-all")),
-        Some(&rust_clorure::clorure::runtime::value::Value::Int(13))
+        session.global(&Symbol::parse("demo.all/via-all")),
+        Some(clorure::runtime::value::Value::Int(13))
     );
     assert_eq!(
-        session
-            .runtime_state
-            .get(&Symbol::parse("demo.all/via-all-macro")),
-        Some(&rust_clorure::clorure::runtime::value::Value::Int(55))
+        session.global(&Symbol::parse("demo.all/via-all-macro")),
+        Some(clorure::runtime::value::Value::Int(55))
     );
     let fnapp_outcome = session
         .load_ns(&Symbol::parse("demo.fnapp"), AnalysisEnv::default())
@@ -677,29 +628,23 @@ fn session_loads_files_and_namespaces() {
             .contains(&Symbol::parse("demo.fnapp/via-defn"))
     );
     assert_eq!(
-        session
-            .runtime_state
-            .get(&Symbol::parse("demo.fnapp/via-defn")),
-        Some(&rust_clorure::clorure::runtime::value::Value::Int(7))
+        session.global(&Symbol::parse("demo.fnapp/via-defn")),
+        Some(clorure::runtime::value::Value::Int(7))
     );
     assert_eq!(
-        session
-            .runtime_state
-            .get(&Symbol::parse("demo.fnapp/via-defn-arity2")),
-        Some(&rust_clorure::clorure::runtime::value::Value::Int(11))
+        session.global(&Symbol::parse("demo.fnapp/via-defn-arity2")),
+        Some(clorure::runtime::value::Value::Int(11))
     );
     assert_eq!(
-        session
-            .runtime_state
-            .get(&Symbol::parse("demo.fnapp/via-defn-rest")),
-        Some(&rust_clorure::clorure::runtime::value::Value::Int(2))
+        session.global(&Symbol::parse("demo.fnapp/via-defn-rest")),
+        Some(clorure::runtime::value::Value::Int(2))
     );
 }
 
 #[test]
 fn aot_backend_emits_registration_scaffold() {
     let mut state = CompilerState::default();
-    let form = rust_clorure::clorure::reader::read_all("(def answer \"42 \\\"ok\\\"\")")
+    let form = clorure::reader::read_all("(def answer \"42 \\\"ok\\\"\")")
         .unwrap()
         .remove(0);
     let ast = analyze(form, &mut state, AnalysisEnv::default()).unwrap();
@@ -850,8 +795,9 @@ fn repl_errors_include_source_locations_without_panicking_on_integer_overflow() 
         file: Some("example.clj".into()),
         ..AnalysisEnv::default()
     };
-    let overflow =
-        repl::eval_str(&mut session, "(inc 9223372036854775807)", env.clone()).unwrap_err();
+    let overflow = repl::eval_str(&mut session, "(inc 9223372036854775807)", env.clone())
+        .unwrap_err()
+        .to_string();
     assert!(overflow.contains("integer overflow in +"), "{overflow}");
     assert!(overflow.contains("clrs/core.cljs:"), "{overflow}");
     assert!(
@@ -863,15 +809,19 @@ fn repl_errors_include_source_locations_without_panicking_on_integer_overflow() 
         1,
         "expected single ' at ' location clause, got: {overflow}"
     );
-    let bad_escape = repl::eval_str(&mut session, "\n\"x\\q\"", env.clone()).unwrap_err();
+    let bad_escape = repl::eval_str(&mut session, "\n\"x\\q\"", env.clone())
+        .unwrap_err()
+        .to_string();
     assert!(bad_escape.contains("example.clj:2:3"), "{bad_escape}");
-    let bad_recur = repl::eval_str(&mut session, "(loop [x 1]\n  (recur))", env).unwrap_err();
+    let bad_recur = repl::eval_str(&mut session, "(loop [x 1]\n  (recur))", env)
+        .unwrap_err()
+        .to_string();
     assert!(bad_recur.contains("example.clj:2:3"), "{bad_recur}");
 }
 
 #[test]
 fn filesystem_loader_rejects_path_traversal_namespaces() {
-    use rust_clorure::clorure::session::{FileSystemLoader, Loader};
+    use clorure::session::{FileSystemLoader, Loader};
 
     let loader = FileSystemLoader::with_roots(vec![std::env::temp_dir()]);
     for bad in [
@@ -884,7 +834,7 @@ fn filesystem_loader_rejects_path_traversal_namespaces() {
         "trailing.",
         "$macros",
     ] {
-        let err = loader.load_ns(&Symbol::parse(bad)).unwrap_err();
+        let err = loader.load_ns(&Symbol::parse(bad)).unwrap_err().to_string();
         assert!(
             err.contains("invalid namespace name"),
             "expected invalid namespace error for {bad:?}, got {err}"
@@ -892,8 +842,9 @@ fn filesystem_loader_rejects_path_traversal_namespaces() {
     }
 
     let mut session = Session::default();
-    let deep_err =
-        repl::eval_str(&mut session, &"[".repeat(100_000), AnalysisEnv::default()).unwrap_err();
+    let deep_err = repl::eval_str(&mut session, &"[".repeat(100_000), AnalysisEnv::default())
+        .unwrap_err()
+        .to_string();
     assert!(
         deep_err.contains("maximum reader nesting depth"),
         "{deep_err}"
@@ -902,7 +853,7 @@ fn filesystem_loader_rejects_path_traversal_namespaces() {
 
 #[test]
 fn session_new_bootstraps_core_once_and_propagates_ns_and_detects_cycles() {
-    use rust_clorure::clorure::session::{Loader, VmEvaluator};
+    use clorure::session::{Loader, VmEvaluator};
     use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -911,21 +862,23 @@ fn session_new_bootstraps_core_once_and_propagates_ns_and_detects_cycles() {
     }
 
     impl Loader for CountingLoader {
-        fn load_file(&self, _path: &Path) -> Result<String, String> {
-            Err("unsupported".to_string())
+        fn load_file(&self, _path: &Path) -> Result<String, clorure::ClorureError> {
+            Err(clorure::ClorureError::runtime("unsupported"))
         }
 
-        fn load_ns(&self, ns: &Symbol) -> Result<String, String> {
+        fn load_ns(&self, ns: &Symbol) -> Result<String, clorure::ClorureError> {
             if ns.to_string() == "clrs.core" {
                 self.core_loads.fetch_add(1, Ordering::SeqCst);
             }
-            if let Some(source) = rust_clorure::clorure::core::embedded_namespace_source(ns) {
+            if let Some(source) = clorure::core::embedded_namespace_source(ns) {
                 return Ok(source.to_string());
             }
             match ns.to_string().as_str() {
                 "cycle.a" => Ok("(ns cycle.a (:require [cycle.b]))".to_string()),
                 "cycle.b" => Ok("(ns cycle.b (:require [cycle.a]))".to_string()),
-                other => Err(format!("missing namespace {other}")),
+                other => Err(clorure::ClorureError::runtime(format!(
+                    "missing namespace {other}"
+                ))),
             }
         }
     }
@@ -935,7 +888,7 @@ fn session_new_bootstraps_core_once_and_propagates_ns_and_detects_cycles() {
         Arc::new(CountingLoader {
             core_loads: Arc::clone(&core_loads),
         }),
-        Arc::new(VmEvaluator),
+        Arc::new(VmEvaluator::default()),
     );
     assert_eq!(core_loads.load(Ordering::SeqCst), 1);
 
@@ -947,22 +900,18 @@ fn session_new_bootstraps_core_once_and_propagates_ns_and_detects_cycles() {
     .unwrap();
     assert_eq!(ns_eval.produced_vars, vec![Symbol::parse("alpha.core/v")]);
     assert_eq!(
-        session.runtime_state.get(&Symbol::parse("alpha.core/v")),
-        Some(&Value::Int(10))
+        session.global(&Symbol::parse("alpha.core/v")),
+        Some(Value::Int(10))
     );
-    match ns_eval.return_value {
-        Some(Value::Form(form)) => {
-            assert_eq!(
-                form.value,
-                rust_clorure::clorure::forms::FormKind::Symbol(Symbol::parse("alpha.core/v"))
-            );
-        }
-        other => panic!("expected quoted symbol form, got {other:?}"),
-    }
+    assert_eq!(
+        ns_eval.return_value,
+        Some(Value::symbol(Symbol::parse("alpha.core/v")))
+    );
 
     let cycle_err = session
         .load_ns(&Symbol::parse("cycle.a"), AnalysisEnv::default())
-        .unwrap_err();
+        .unwrap_err()
+        .to_string();
     assert!(
         cycle_err.contains("circular namespace require"),
         "{cycle_err}"
@@ -975,7 +924,7 @@ fn session_new_bootstraps_core_once_and_propagates_ns_and_detects_cycles() {
     )
     .unwrap();
     let publics = &session
-        .compiler_state
+        .compiler_state()
         .namespace_analysis(&Symbol::parse("dup.core"))
         .unwrap()
         .publics;
@@ -1026,7 +975,8 @@ fn semantics_fixes_cover_or_shadowing_self_fn_extend_type_and_nth() {
             &format!("(nth (vector 1 2 3) {bad_idx})"),
             AnalysisEnv::default(),
         )
-        .unwrap_err();
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("out of bounds"), "{bad_idx}: {err}");
     }
 }
@@ -1039,8 +989,9 @@ fn boundary_forms_finally_throw_and_multistage_closure_shadowing() {
         eval_value(&mut session, "-9223372036854775808"),
         Value::Int(i64::MIN)
     );
-    let max_plus_one =
-        repl::eval_str(&mut session, "9223372036854775808", AnalysisEnv::default()).unwrap_err();
+    let max_plus_one = repl::eval_str(&mut session, "9223372036854775808", AnalysisEnv::default())
+        .unwrap_err()
+        .to_string();
     assert!(
         max_plus_one.contains("invalid integer literal"),
         "{max_plus_one}"
@@ -1091,4 +1042,62 @@ fn boundary_forms_finally_throw_and_multistage_closure_shadowing() {
             ]),
         ])
     );
+}
+
+#[test]
+fn filesystem_loader_never_searches_the_current_directory() {
+    use clorure::{ClorureError, FileSystemLoader, LoadErrorKind, Loader};
+    use std::path::Path;
+
+    let kind = |result: Result<String, ClorureError>| match result {
+        Err(ClorureError::Load(error)) => error.kind,
+        other => panic!("expected a load error, got {other:?}"),
+    };
+    // Cargo runs tests in the package root, where these files exist.
+    assert!(Path::new("clrs/core.cljs").exists());
+    let rootless = FileSystemLoader::with_roots(Vec::new());
+    assert_eq!(
+        kind(rootless.load_ns(&Symbol::parse("clrs.core.missing"))),
+        LoadErrorKind::NotFound
+    );
+    assert_eq!(
+        kind(rootless.load_file(Path::new("clrs/core.cljs"))),
+        LoadErrorKind::NotFound
+    );
+
+    let temp_dir = UniqueTempDir::new("roots");
+    fs::create_dir_all(temp_dir.path().join("clrs/core")).unwrap();
+    fs::write(temp_dir.path().join("clrs/core/missing.clj"), "1").unwrap();
+    fs::create_dir_all(temp_dir.path().join("broken.cljs")).unwrap();
+    let rooted = FileSystemLoader::with_roots(vec![temp_dir.path().into()]);
+    assert_eq!(
+        rooted.load_ns(&Symbol::parse("clrs.core.missing")),
+        Ok("1".to_string())
+    );
+    assert_eq!(
+        rooted.load_file(Path::new("clrs/core/missing.clj")),
+        Ok("1".to_string())
+    );
+    assert_eq!(
+        kind(rooted.load_ns(&Symbol::parse("broken"))),
+        LoadErrorKind::Io
+    );
+}
+
+#[test]
+fn session_emits_rust_scaffolding_without_evaluating() {
+    let mut session = Session::default();
+    let generated = session
+        .emit_rust(
+            "(ns demo.aot) (def answer (throw 42))",
+            AnalysisEnv::default(),
+            &AotManifest {
+                ns: "demo.aot".to_string(),
+                entrypoints: vec!["demo.aot/answer".to_string()],
+            },
+        )
+        .unwrap();
+    assert_eq!(generated.len(), 2);
+    assert!(generated[1].contains("demo.aot/answer"));
+    assert_eq!(session.global(&Symbol::parse("demo.aot/answer")), None);
 }

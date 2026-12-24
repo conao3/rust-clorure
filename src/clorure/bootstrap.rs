@@ -3,6 +3,7 @@ use std::sync::OnceLock;
 
 use crate::clorure::backend::bytecode::Vm;
 use crate::clorure::env::{AnalysisEnv, CompilerState, NamespaceAnalysis};
+use crate::clorure::error::ClorureError;
 use crate::clorure::forms::Symbol;
 use crate::clorure::runtime::value::Value;
 use crate::clorure::{analyzer, compiler, core, reader};
@@ -99,25 +100,24 @@ fn evaluate_bootstrap_source(
     source: &str,
     ns: &str,
     path: &str,
-) -> Result<(), String> {
+) -> Result<(), ClorureError> {
     let options = reader::ReaderOptions {
         file: Some(path.to_string()),
         current_ns: ns.to_string(),
         ..reader::ReaderOptions::default()
     };
-    let forms =
-        reader::read_all_with_options(source, options).map_err(|error| error.to_string())?;
+    let forms = reader::read_all_with_options(source, options)?;
     let mut env = AnalysisEnv::default().with_ns(Symbol::parse(ns));
     env.file = Some(path.to_string());
     for form in forms {
-        let ast = analyzer::analyze(form, state, env.clone()).map_err(|error| error.to_string())?;
+        let ast = analyzer::analyze(form, state, env.clone())?;
         let compiler::CompiledArtifact::Bytecode(program) =
             compiler::compile(&ast, compiler::BackendTarget::Bytecode)
         else {
             unreachable!();
         };
         let mut vm = Vm::with_globals(runtime_state.clone());
-        let value = vm.run(&program).map_err(|error| error.to_string())?;
+        let value = vm.run(&program)?;
         *runtime_state = vm.snapshot_globals();
         for symbol in &program.produced_vars {
             state.register_var(

@@ -1,9 +1,9 @@
-use rust_clorure::clorure::analyzer::analyze;
-use rust_clorure::clorure::ast::AstOp;
-use rust_clorure::clorure::env::{AnalysisContext, AnalysisEnv, CompilerState};
-use rust_clorure::clorure::forms::Symbol;
-use rust_clorure::clorure::reader::read_all;
-use rust_clorure::clorure::runtime::value::Value;
+use clorure::analyzer::analyze;
+use clorure::ast::AstOp;
+use clorure::env::{AnalysisContext, AnalysisEnv, CompilerState};
+use clorure::forms::Symbol;
+use clorure::reader::read_all;
+use clorure::runtime::value::Value;
 
 #[test]
 fn analyzer_builds_ns_and_def_nodes() {
@@ -327,15 +327,12 @@ fn locals_shadow_special_forms_and_macros_and_qualified_clauses_are_not_special(
     let body = &ast.children[1];
     assert_eq!(body.children[0].op, AstOp::Invoke);
 
-    let mut expander = rust_clorure::clorure::macro_support::MacroExpander::default();
+    let mut expander = clorure::macro_support::MacroExpander::default();
     state.register_macro(
         Symbol::parse("clrs.core$macros/when"),
-        rust_clorure::clorure::runtime::value::FnValue {
-            name: Some(Symbol::parse("when")),
-            arity: 2,
-            func: std::sync::Arc::new(|_| Ok(Value::Int(0))),
-            meta: None,
-        },
+        clorure::runtime::value::FnValue::native(Some(Symbol::parse("when")), 2, |_| {
+            Ok(Value::Int(0))
+        }),
     );
     let call_form = read_all("(when 1 2)").unwrap().remove(0);
     let env_with_local = AnalysisEnv::default().with_local(Symbol::parse("when"));

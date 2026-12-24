@@ -1,6 +1,9 @@
 (ns clrs.core)
 
 (def + clorure.bootstrap.primitives/+)
+(def - clorure.bootstrap.primitives/-)
+(def * clorure.bootstrap.primitives/*)
+(def / clorure.bootstrap.primitives//)
 (def vector clorure.bootstrap.primitives/vector)
 (def list clorure.bootstrap.primitives/list)
 (def count clorure.bootstrap.primitives/count)
@@ -18,6 +21,9 @@
 (def concat clorure.bootstrap.primitives/concat)
 (def meta clorure.bootstrap.primitives/meta)
 (def with-meta clorure.bootstrap.primitives/with-meta)
+(def get clorure.bootstrap.primitives/get)
+(def hash-map clorure.bootstrap.primitives/hash-map)
+(def str clorure.bootstrap.primitives/str)
 
 (def identity (fn [x] x))
 (def inc (fn [x] (+ x 1)))

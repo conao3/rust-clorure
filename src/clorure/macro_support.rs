@@ -1,10 +1,35 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
 
 use crate::clorure::env::{AnalysisEnv, CompilerState};
 use crate::clorure::forms::{Form, FormKind, ReaderMeta, Symbol};
-use crate::clorure::runtime::value::{FnValue, Value};
+use crate::clorure::runtime::value::{FnBody, FnValue, Value};
 
-static GENSYM_COUNTER: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static HOST_INTEROP_DENIED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Blocks host adapter calls on this thread until it is dropped.
+struct HostInteropDenial {
+    previous: bool,
+}
+
+impl HostInteropDenial {
+    fn enter(denied: bool) -> Self {
+        let previous = HOST_INTEROP_DENIED.replace(denied || HOST_INTEROP_DENIED.get());
+        Self { previous }
+    }
+}
+
+impl Drop for HostInteropDenial {
+    fn drop(&mut self) {
+        HOST_INTEROP_DENIED.set(self.previous);
+    }
+}
+
+/// Reports whether the current thread expands a macro whose policy forbids host interop.
+pub(crate) fn host_interop_denied() -> bool {
+    HOST_INTEROP_DENIED.get()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpansionBudget {
@@ -128,14 +153,17 @@ impl MacroExpander {
 
         let args = items[1..]
             .iter()
-            .cloned()
-            .map(|item| Value::Form(Box::new(item)))
+            .map(|item| match function.body {
+                FnBody::Native(_) => Value::Form(Box::new(item.clone())),
+                FnBody::Closure(_) => Value::macro_argument(item),
+            })
             .collect::<Vec<_>>();
-        let result = (function.func)(&args)
-            .map_err(|message| MacroError::new(message, form.meta.clone()))?;
+        let denial = HostInteropDenial::enter(!self.policy.allow_host_interop);
+        let result = function.call(&args);
+        drop(denial);
         let expanded = result
-            .into_form(form.meta.clone())
-            .map_err(|message| MacroError::new(message, form.meta.clone()))?;
+            .and_then(|value| value.into_form(form.meta.clone()))
+            .map_err(|error| MacroError::new(error.to_string(), form.meta.clone()))?;
         Ok(Some(expanded))
     }
 
@@ -174,8 +202,7 @@ impl MacroExpander {
 }
 
 pub fn gensym(prefix: Option<&str>) -> Symbol {
-    let id = GENSYM_COUNTER.fetch_add(1, Ordering::SeqCst) + 1;
-    Symbol::parse(&format!("{}__gensym__{id}", prefix.unwrap_or("G__")))
+    Symbol::gensym(prefix.unwrap_or("G__"))
 }
 
 pub fn defmacro(state: &mut CompilerState, symbol: Symbol, func: FnValue) {
