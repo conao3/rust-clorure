@@ -1,0 +1,1116 @@
+clorure 0.1.0 | 2979077e447068d49b6f037de5ccb531aff2a159 | rustdoc 1.100.1
+Public paths, declarations, inherent methods and explicit trait implementations.
+Whitespace normalized. Auto and blanket implementations excluded.
+
+clorure::analyzer::analyze
+pub fn analyze( form: Form, state: &mut CompilerState, env: AnalysisEnv, ) -> Result<AstNode, AnalyzerError>
+
+clorure::analyzer::analyze_with_expander
+pub fn analyze_with_expander( form: Form, state: &mut CompilerState, env: AnalysisEnv, expander: &mut MacroExpander, ) -> Result<AstNode, AnalyzerError>
+
+mod clorure::analyzer
+
+clorure::analyzer::AnalyzerError
+pub struct AnalyzerError { pub message: String, pub form: Box<Form>, pub macro_error: Option<Box<MacroError>>, }
+  impl Clone for AnalyzerError
+  impl Debug for AnalyzerError
+  impl Display for AnalyzerError
+  impl Eq for AnalyzerError
+  impl Error for AnalyzerError
+  impl From<AnalyzerError> for ClorureError
+  impl PartialEq for AnalyzerError
+  impl StructuralPartialEq for AnalyzerError
+
+clorure::aot::emit_with_manifest
+pub fn emit_with_manifest(node: &AstNode, manifest: &AotManifest) -> String
+
+mod clorure::aot
+
+clorure::aot::AotManifest
+pub struct AotManifest { pub ns: String, pub entrypoints: Vec<String>, }
+  impl Clone for AotManifest
+  impl Debug for AotManifest
+  impl Default for AotManifest
+  impl Eq for AotManifest
+  impl PartialEq for AotManifest
+  impl StructuralPartialEq for AotManifest
+
+clorure::ast::AstOp
+pub enum AstOp { Constant, SymbolRef, Vector, Map, Invoke, Ns, Def, DefMacro, DefProtocol, ExtendType, Fn, Let, If, Do, Loop, Recur, Quote, Var, Try, Throw, }
+  impl Clone for AstOp
+  impl Debug for AstOp
+  impl Eq for AstOp
+  impl PartialEq for AstOp
+  impl StructuralPartialEq for AstOp
+
+mod clorure::ast
+
+clorure::ast::AstNode
+pub struct AstNode { pub op: AstOp, pub env: AnalysisEnv, pub form: Form, pub tag: Option<Symbol>, pub children: Vec<AstNode>, pub attrs: BTreeMap<String, Value>, }
+  pub fn new(op: AstOp, env: AnalysisEnv, form: Form) -> Self
+  pub fn with_tag(self, tag: Symbol) -> Self
+  pub fn with_children(self, children: Vec<AstNode>) -> Self
+  pub fn with_attr(self, key: impl Into<String>, value: Value) -> Self
+  impl Clone for AstNode
+  impl Debug for AstNode
+  impl Eq for AstNode
+  impl PartialEq for AstNode
+  impl StructuralPartialEq for AstNode
+
+clorure::backend::bytecode::Instruction
+pub enum Instruction { Const(Value), MakeVector(usize), MakeMap(usize), LookupVar(Symbol), LookupLocal(String), SetLocal(String), SetGlobal(Symbol), Call(usize), TailCall(usize), Jump(usize), BranchNil(usize), MakeClosure { self_name: Option<String>, methods: Arc<Vec<ClosureMethod>>, captured: Vec<String>, }, RecurTo { bindings: Vec<String>, target: usize, }, PushHandler(usize), PushFinally(usize), PopHandler, EnterFinally, EndFinally, Throw, Pop, Return, }
+  impl Clone for Instruction
+  impl Debug for Instruction
+  impl Eq for Instruction
+  impl PartialEq for Instruction
+  impl StructuralPartialEq for Instruction
+
+clorure::backend::bytecode::VmErrorKind
+pub enum VmErrorKind { Runtime, Thrown, ResourceLimit, }
+  impl Clone for VmErrorKind
+  impl Copy for VmErrorKind
+  impl Debug for VmErrorKind
+  impl Eq for VmErrorKind
+  impl PartialEq for VmErrorKind
+  impl StructuralPartialEq for VmErrorKind
+
+clorure::backend::bytecode::emit
+pub fn emit(node: &AstNode) -> BytecodeProgram
+
+mod clorure::backend::bytecode
+
+clorure::backend::bytecode::BytecodeProgram
+pub struct BytecodeProgram { pub instructions: Vec<Instruction>, pub source_map: Vec<ReaderMeta>, pub produced_vars: Vec<Symbol>, pub produced_macros: Vec<Symbol>, }
+  impl Clone for BytecodeProgram
+  impl Debug for BytecodeProgram
+  impl Default for BytecodeProgram
+  impl Eq for BytecodeProgram
+  impl PartialEq for BytecodeProgram
+  impl StructuralPartialEq for BytecodeProgram
+
+clorure::backend::bytecode::Closure
+pub struct Closure { /* private fields */ }
+
+clorure::backend::bytecode::ClosureMethod
+pub struct ClosureMethod { pub params: Vec<String>, pub rest: Option<String>, pub body: BytecodeProgram, }
+  impl Clone for ClosureMethod
+  impl Debug for ClosureMethod
+  impl Eq for ClosureMethod
+  impl PartialEq for ClosureMethod
+  impl StructuralPartialEq for ClosureMethod
+
+clorure::backend::bytecode::StackTraceFrame
+pub struct StackTraceFrame { pub ip: usize, pub span: ReaderMeta, }
+  impl Clone for StackTraceFrame
+  impl Debug for StackTraceFrame
+  impl Eq for StackTraceFrame
+  impl PartialEq for StackTraceFrame
+  impl StructuralPartialEq for StackTraceFrame
+
+clorure::backend::bytecode::Vm
+pub struct Vm { /* private fields */ }
+  pub fn with_globals(globals: HashMap<Symbol, Value>) -> Self
+  pub fn with_shared_globals(globals: SharedGlobals) -> Self
+  pub fn with_limits(self, limits: VmLimits) -> Self
+  pub fn snapshot_globals(&self) -> HashMap<Symbol, Value>
+  pub fn run(&mut self, program: &BytecodeProgram) -> Result<Value, VmError>
+  pub fn run_with_locals( &mut self, program: &BytecodeProgram, locals: HashMap<String, Value>, ) -> Result<Value, VmError>
+  impl Clone for Vm
+  impl Debug for Vm
+  impl Default for Vm
+
+clorure::backend::bytecode::VmError
+pub struct VmError { pub kind: VmErrorKind, pub message: String, pub thrown: Option<Box<Value>>, pub stacktrace: Vec<StackTraceFrame>, }
+  pub fn runtime(message: impl Into<String>) -> Self
+  pub fn thrown(value: Value) -> Self
+  pub fn caught_value(&self) -> Value
+  impl Clone for VmError
+  impl Debug for VmError
+  impl Display for VmError
+  impl Eq for VmError
+  impl Error for VmError
+  impl From<ClorureError> for VmError
+  impl From<VmError> for ClorureError
+  impl PartialEq for VmError
+  impl StructuralPartialEq for VmError
+
+clorure::backend::bytecode::VmLimits
+pub struct VmLimits { pub max_call_depth: usize, pub fuel: Option<u64>, }
+  impl Clone for VmLimits
+  impl Copy for VmLimits
+  impl Debug for VmLimits
+  impl Default for VmLimits
+  impl Eq for VmLimits
+  impl PartialEq for VmLimits
+  impl StructuralPartialEq for VmLimits
+
+clorure::backend::bytecode::SharedGlobals
+pub type SharedGlobals = Arc<Mutex<HashMap<Symbol, Value>>>;
+
+mod clorure::backend
+
+clorure::backend::rust_backend::emit
+pub fn emit(node: &AstNode) -> String
+
+clorure::backend::rust_backend::emit_with_manifest
+pub fn emit_with_manifest(node: &AstNode, manifest: &AotManifest) -> String
+
+mod clorure::backend::rust_backend
+
+clorure::backend::rust_backend::AotManifest
+pub struct AotManifest { pub ns: String, pub entrypoints: Vec<String>, }
+  impl Clone for AotManifest
+  impl Debug for AotManifest
+  impl Default for AotManifest
+  impl Eq for AotManifest
+  impl PartialEq for AotManifest
+  impl StructuralPartialEq for AotManifest
+
+clorure::backend::verify::verify_bytecode
+pub fn verify_bytecode(program: &BytecodeProgram) -> Result<(), VerifyError>
+
+mod clorure::backend::verify
+
+clorure::backend::verify::VerifyError
+pub struct VerifyError { pub ip: usize, pub message: String, }
+  impl Clone for VerifyError
+  impl Debug for VerifyError
+  impl Display for VerifyError
+  impl Eq for VerifyError
+  impl Error for VerifyError
+  impl PartialEq for VerifyError
+  impl StructuralPartialEq for VerifyError
+
+clorure::bootstrap::bootstrap_runtime_state
+pub fn bootstrap_runtime_state(state: &CompilerState) -> HashMap<Symbol, Value>
+
+clorure::bootstrap::dump_core
+pub fn dump_core() -> CoreDump
+
+clorure::bootstrap::dump_core_from_state
+pub fn dump_core_from_state(state: &CompilerState) -> CoreDump
+
+clorure::bootstrap::empty_state
+pub fn empty_state() -> CompilerState
+
+clorure::bootstrap::load_analysis_cache
+pub fn load_analysis_cache(state: &mut CompilerState, dump: CoreDump)
+
+mod clorure::bootstrap
+
+clorure::bootstrap::CoreDump
+pub struct CoreDump { pub namespaces: HashMap<Symbol, NamespaceAnalysis>, pub vars: HashMap<Symbol, Value>, pub source_maps: HashMap<Symbol, String>, }
+  impl Clone for CoreDump
+  impl Debug for CoreDump
+  impl Default for CoreDump
+  impl Eq for CoreDump
+  impl PartialEq for CoreDump
+  impl StructuralPartialEq for CoreDump
+
+clorure::compiler::BackendTarget
+pub enum BackendTarget { Bytecode, Rust, }
+  impl Clone for BackendTarget
+  impl Debug for BackendTarget
+  impl Eq for BackendTarget
+  impl PartialEq for BackendTarget
+  impl StructuralPartialEq for BackendTarget
+
+clorure::compiler::CompiledArtifact
+pub enum CompiledArtifact { Bytecode(BytecodeProgram), Rust(String), }
+  impl Clone for CompiledArtifact
+  impl Debug for CompiledArtifact
+  impl Eq for CompiledArtifact
+  impl PartialEq for CompiledArtifact
+  impl StructuralPartialEq for CompiledArtifact
+
+clorure::compiler::compile
+pub fn compile(node: &AstNode, target: BackendTarget) -> CompiledArtifact
+
+mod clorure::compiler
+
+clorure::core::BOOTSTRAP_NS
+pub const BOOTSTRAP_NS: &str = "clorure.bootstrap.primitives";
+
+clorure::core::CORE_MACROS_NS
+pub const CORE_MACROS_NS: &str = "clrs.core$macros";
+
+clorure::core::CORE_MACROS_SOURCE_PATH
+pub const CORE_MACROS_SOURCE_PATH: &str = "clrs/core.cljc";
+
+clorure::core::CORE_NS
+pub const CORE_NS: &str = "clrs.core";
+
+clorure::core::CORE_SOURCE_PATH
+pub const CORE_SOURCE_PATH: &str = "clrs/core.cljs";
+
+clorure::core::CompatibilityPhase
+pub enum CompatibilityPhase { Phase1, Phase2, Phase3, }
+  impl Clone for CompatibilityPhase
+  impl Copy for CompatibilityPhase
+  impl Debug for CompatibilityPhase
+  impl Eq for CompatibilityPhase
+  impl PartialEq for CompatibilityPhase
+  impl StructuralPartialEq for CompatibilityPhase
+
+clorure::core::ImplementationStatus
+pub enum ImplementationStatus { Implemented, Partial, Planned, }
+  pub fn as_str(self) -> &'static str
+  impl Clone for ImplementationStatus
+  impl Copy for ImplementationStatus
+  impl Debug for ImplementationStatus
+  impl Display for ImplementationStatus
+  impl Eq for ImplementationStatus
+  impl PartialEq for ImplementationStatus
+  impl StructuralPartialEq for ImplementationStatus
+
+clorure::core::core_macros_source
+pub fn core_macros_source() -> String
+
+clorure::core::core_source
+pub fn core_source() -> String
+
+clorure::core::default_call_context
+pub fn default_call_context() -> CallContext
+
+clorure::core::embedded_namespace_source
+pub fn embedded_namespace_source(ns: &Symbol) -> Option<&'static str>
+
+clorure::core::feature_matrix
+pub fn feature_matrix() -> Vec<FeatureStatus>
+
+clorure::core::install_bootstrap_primitives
+pub fn install_bootstrap_primitives( state: &mut CompilerState, runtime_state: &mut HashMap<Symbol, Value>, )
+
+clorure::core::install_into_state
+pub fn install_into_state( state: &mut CompilerState, runtime_state: &mut HashMap<Symbol, Value>, registry: &BuiltinRegistry, )
+
+clorure::core::install_phase1
+pub fn install_phase1(registry: &mut BuiltinRegistry)
+
+clorure::core::is_compat_branch_supported
+pub fn is_compat_branch_supported( feature: &str, phase: CompatibilityPhase, ) -> bool
+
+clorure::core::phase_for
+pub fn phase_for(feature: &str) -> Option<CompatibilityPhase>
+
+clorure::core::source_map_for
+pub fn source_map_for(ns: &Symbol) -> Option<String>
+
+mod clorure::core
+
+clorure::core::FeatureStatus
+pub struct FeatureStatus { pub area: &'static str, pub phase1: bool, pub phase2: bool, pub phase3: bool, }
+  pub fn status(&self) -> ImplementationStatus
+  impl Clone for FeatureStatus
+  impl Debug for FeatureStatus
+  impl Eq for FeatureStatus
+  impl PartialEq for FeatureStatus
+  impl StructuralPartialEq for FeatureStatus
+
+clorure::Capability
+pub enum Capability { FileIo, Clock, Process, Network, }
+  impl Clone for Capability
+  impl Copy for Capability
+  impl Debug for Capability
+  impl Display for Capability
+  impl Eq for Capability
+  impl Hash for Capability
+  impl PartialEq for Capability
+  impl StructuralPartialEq for Capability
+
+clorure::ClorureError
+pub enum ClorureError { Reader(ReaderError), Analyzer(AnalyzerError), Macro(MacroError), Vm(Box<VmError>), Load(LoadError), }
+  pub fn runtime(message: impl Into<String>) -> Self
+  pub fn as_vm(&self) -> Option<&VmError>
+  impl Clone for ClorureError
+  impl Debug for ClorureError
+  impl Display for ClorureError
+  impl Eq for ClorureError
+  impl Error for ClorureError
+  impl From<AnalyzerError> for ClorureError
+  impl From<ClorureError> for VmError
+  impl From<LoadError> for ClorureError
+  impl From<MacroError> for ClorureError
+  impl From<ReaderError> for ClorureError
+  impl From<VmError> for ClorureError
+  impl PartialEq for ClorureError
+  impl StructuralPartialEq for ClorureError
+
+clorure::FormKind
+pub enum FormKind { Nil, Bool(bool), Int(i64), String(String), Keyword(Keyword), Symbol(Symbol), List(Vec<Form>), Vector(Vec<Form>), Map(Vec<(Form, Form)>), Quote(Box<Form>), SyntaxQuote(Box<Form>), Unquote(Box<Form>), UnquoteSplicing(Box<Form>), TaggedLiteral { tag: Symbol, value: Box<Form>, }, }
+  impl Clone for FormKind
+  impl Debug for FormKind
+  impl Eq for FormKind
+  impl PartialEq for FormKind
+  impl StructuralPartialEq for FormKind
+
+clorure::LoadErrorKind
+pub enum LoadErrorKind { InvalidName, NotFound, CircularRequire, Io, }
+  impl Clone for LoadErrorKind
+  impl Copy for LoadErrorKind
+  impl Debug for LoadErrorKind
+  impl Eq for LoadErrorKind
+  impl PartialEq for LoadErrorKind
+  impl StructuralPartialEq for LoadErrorKind
+
+clorure::Value
+pub enum Value { Nil, Bool(bool), Int(i64), String(String), Keyword(Keyword), Symbol(SymbolValue), List(PersistentList), Vector(PersistentVector), Map(PersistentMap), Set(PersistentSet), Form(Box<Form>), Fn(FnValue), Macro(FnValue), OpaqueHandle(u64), }
+  pub fn symbol(symbol: Symbol) -> Self
+  pub fn list(items: Vec<Value>) -> Self
+  pub fn vector(items: Vec<Value>) -> Self
+  pub fn map(entries: Vec<(Value, Value)>) -> Result<Self, ClorureError>
+  pub fn set(entries: Vec<Value>) -> Result<Self, ClorureError>
+  pub fn is_truthy(&self) -> bool
+  pub fn with_meta(self, meta: MetaMap) -> Self
+  pub fn meta(&self) -> Option<&MetaMap>
+  pub fn invoke(&self, args: &[Value]) -> Result<Value, ClorureError>
+  pub fn get(&self, key: &Value) -> Option<Value>
+  pub fn seq_items(&self) -> Option<Vec<Value>>
+  pub fn opened(&self) -> Cow<'_, Value>
+  pub fn macro_argument(form: &Form) -> Self
+  pub fn from_form(form: &Form) -> Result<Self, ClorureError>
+  pub fn into_form(self, meta: ReaderMeta) -> Result<Form, ClorureError>
+  impl Clone for Value
+  impl Debug for Value
+  impl Display for Value
+  impl Eq for Value
+  impl Hash for Value
+  impl PartialEq for Value
+
+clorure::VmErrorKind
+pub enum VmErrorKind { Runtime, Thrown, ResourceLimit, }
+  impl Clone for VmErrorKind
+  impl Copy for VmErrorKind
+  impl Debug for VmErrorKind
+  impl Eq for VmErrorKind
+  impl PartialEq for VmErrorKind
+  impl StructuralPartialEq for VmErrorKind
+
+clorure::env::AnalysisContext
+pub enum AnalysisContext { Expr, Statement, Return, MacroExpansion, }
+  impl Clone for AnalysisContext
+  impl Debug for AnalysisContext
+  impl Eq for AnalysisContext
+  impl PartialEq for AnalysisContext
+  impl StructuralPartialEq for AnalysisContext
+
+mod clorure::env
+
+clorure::env::AnalysisEnv
+pub struct AnalysisEnv { pub file: Option<String>, pub ns: Symbol, pub locals: HashMap<String, LocalBinding>, pub context: AnalysisContext, pub loop_depth: usize, pub macroexpansion_depth: usize, }
+  pub fn with_context(&self, context: AnalysisContext) -> Self
+  pub fn with_ns(&self, ns: Symbol) -> Self
+  pub fn with_local(&self, symbol: Symbol) -> Self
+  pub fn enter_loop(&self) -> Self
+  pub fn enter_macroexpansion(&self) -> Self
+  impl Clone for AnalysisEnv
+  impl Debug for AnalysisEnv
+  impl Default for AnalysisEnv
+  impl Eq for AnalysisEnv
+  impl PartialEq for AnalysisEnv
+  impl StructuralPartialEq for AnalysisEnv
+
+clorure::env::CompilerState
+pub struct CompilerState { pub namespaces: HashMap<Symbol, NamespaceAnalysis>, pub vars: HashMap<Symbol, Value>, pub protocol_definitions: Vec<ProtocolDefinition>, pub constant_table: Vec<Value>, pub source_maps: HashMap<Symbol, String>, pub warnings: Vec<CompilerWarning>, }
+  pub fn add_warning(&mut self, warning: CompilerWarning)
+  pub fn add_constant(&mut self, value: Value) -> usize
+  pub fn register_var(&mut self, symbol: Symbol, value: Value)
+  pub fn unregister_var(&mut self, symbol: &Symbol)
+  pub fn register_macro(&mut self, symbol: Symbol, func: FnValue)
+  pub fn resolve_var(&self, symbol: &Symbol) -> Option<&Value>
+  pub fn register_ns(&mut self, ns: Symbol)
+  pub fn register_ns_with_analysis( &mut self, ns: Symbol, analysis: NamespaceAnalysis, )
+  pub fn namespace_analysis(&self, ns: &Symbol) -> Option<&NamespaceAnalysis>
+  pub fn namespace_analysis_mut( &mut self, ns: &Symbol, ) -> Option<&mut NamespaceAnalysis>
+  pub fn load_source_map(&mut self, ns: Symbol, source_map: String)
+  impl Clone for CompilerState
+  impl Debug for CompilerState
+  impl Default for CompilerState
+  impl Eq for CompilerState
+  impl PartialEq for CompilerState
+  impl StructuralPartialEq for CompilerState
+
+clorure::env::CompilerWarning
+pub struct CompilerWarning { pub kind: String, pub message: String, pub span: ReaderMeta, }
+  pub fn new( kind: impl Into<String>, message: impl Into<String>, span: ReaderMeta, ) -> Self
+  impl Clone for CompilerWarning
+  impl Debug for CompilerWarning
+  impl Eq for CompilerWarning
+  impl PartialEq for CompilerWarning
+  impl StructuralPartialEq for CompilerWarning
+
+clorure::env::LocalBinding
+pub struct LocalBinding { pub symbol: Symbol, pub slot: usize, }
+  impl Clone for LocalBinding
+  impl Debug for LocalBinding
+  impl Eq for LocalBinding
+  impl PartialEq for LocalBinding
+  impl StructuralPartialEq for LocalBinding
+
+clorure::env::NamespaceAnalysis
+pub struct NamespaceAnalysis { pub publics: Vec<Symbol>, pub requires: HashMap<String, Symbol>, pub require_macros: HashMap<String, Symbol>, pub uses: HashMap<String, Symbol>, pub use_macros: HashMap<String, Symbol>, pub renames: HashMap<String, Symbol>, pub rename_macros: HashMap<String, Symbol>, pub bootstrap: bool, }
+  impl Clone for NamespaceAnalysis
+  impl Debug for NamespaceAnalysis
+  impl Default for NamespaceAnalysis
+  impl Eq for NamespaceAnalysis
+  impl PartialEq for NamespaceAnalysis
+  impl StructuralPartialEq for NamespaceAnalysis
+
+clorure::env::ProtocolDefinition
+pub struct ProtocolDefinition { pub name: Symbol, pub methods: Vec<Symbol>, }
+  impl Clone for ProtocolDefinition
+  impl Debug for ProtocolDefinition
+  impl Eq for ProtocolDefinition
+  impl PartialEq for ProtocolDefinition
+  impl StructuralPartialEq for ProtocolDefinition
+
+clorure::error::ClorureError
+pub enum ClorureError { Reader(ReaderError), Analyzer(AnalyzerError), Macro(MacroError), Vm(Box<VmError>), Load(LoadError), }
+  pub fn runtime(message: impl Into<String>) -> Self
+  pub fn as_vm(&self) -> Option<&VmError>
+  impl Clone for ClorureError
+  impl Debug for ClorureError
+  impl Display for ClorureError
+  impl Eq for ClorureError
+  impl Error for ClorureError
+  impl From<AnalyzerError> for ClorureError
+  impl From<ClorureError> for VmError
+  impl From<LoadError> for ClorureError
+  impl From<MacroError> for ClorureError
+  impl From<ReaderError> for ClorureError
+  impl From<VmError> for ClorureError
+  impl PartialEq for ClorureError
+  impl StructuralPartialEq for ClorureError
+
+clorure::error::LoadErrorKind
+pub enum LoadErrorKind { InvalidName, NotFound, CircularRequire, Io, }
+  impl Clone for LoadErrorKind
+  impl Copy for LoadErrorKind
+  impl Debug for LoadErrorKind
+  impl Eq for LoadErrorKind
+  impl PartialEq for LoadErrorKind
+  impl StructuralPartialEq for LoadErrorKind
+
+mod clorure::error
+
+clorure::error::LoadError
+pub struct LoadError { pub kind: LoadErrorKind, pub target: String, pub message: String, }
+  pub fn new( kind: LoadErrorKind, target: impl Into<String>, message: impl Into<String>, ) -> Self
+  impl Clone for LoadError
+  impl Debug for LoadError
+  impl Display for LoadError
+  impl Eq for LoadError
+  impl Error for LoadError
+  impl From<LoadError> for ClorureError
+  impl PartialEq for LoadError
+  impl StructuralPartialEq for LoadError
+
+clorure::forms::SPECIAL_FORMS
+pub const SPECIAL_FORMS: &[&str];
+
+clorure::forms::FormKind
+pub enum FormKind { Nil, Bool(bool), Int(i64), String(String), Keyword(Keyword), Symbol(Symbol), List(Vec<Form>), Vector(Vec<Form>), Map(Vec<(Form, Form)>), Quote(Box<Form>), SyntaxQuote(Box<Form>), Unquote(Box<Form>), UnquoteSplicing(Box<Form>), TaggedLiteral { tag: Symbol, value: Box<Form>, }, }
+  impl Clone for FormKind
+  impl Debug for FormKind
+  impl Eq for FormKind
+  impl PartialEq for FormKind
+  impl StructuralPartialEq for FormKind
+
+mod clorure::forms
+
+clorure::forms::Form
+pub struct Form { pub value: FormKind, pub meta: ReaderMeta, }
+  pub fn new(value: FormKind, meta: ReaderMeta) -> Self
+  pub fn symbol( namespace: Option<String>, name: impl Into<String>, meta: ReaderMeta, ) -> Self
+  pub fn keyword( namespace: Option<String>, name: impl Into<String>, meta: ReaderMeta, ) -> Self
+  pub fn data_eq(&self, other: &Self) -> bool
+  pub fn first_duplicate<'a>( forms: impl Iterator<Item = &'a Self>, ) -> Option<&'a Self>
+  impl Clone for Form
+  impl Debug for Form
+  impl Eq for Form
+  impl PartialEq for Form
+  impl StructuralPartialEq for Form
+
+clorure::forms::Keyword
+pub struct Keyword { /* private fields */ }
+  pub fn new(namespace: Option<String>, name: impl Into<String>) -> Self
+  pub fn parse(input: &str) -> Self
+  pub fn namespace(&self) -> Option<&str>
+  pub fn name(&self) -> &str
+  impl Clone for Keyword
+  impl Debug for Keyword
+  impl Display for Keyword
+  impl Eq for Keyword
+  impl Hash for Keyword
+  impl Ord for Keyword
+  impl PartialEq for Keyword
+  impl PartialOrd for Keyword
+  impl StructuralPartialEq for Keyword
+
+clorure::forms::ReaderMeta
+pub struct ReaderMeta { pub line: usize, pub column: usize, pub end_line: usize, pub end_column: usize, pub file: Option<String>, }
+  pub fn new( line: usize, column: usize, end_line: usize, end_column: usize, file: Option<String>, ) -> Self
+  impl Clone for ReaderMeta
+  impl Debug for ReaderMeta
+  impl Display for ReaderMeta
+  impl Eq for ReaderMeta
+  impl PartialEq for ReaderMeta
+  impl StructuralPartialEq for ReaderMeta
+
+clorure::forms::Symbol
+pub struct Symbol { /* private fields */ }
+  pub fn new(namespace: Option<String>, name: impl Into<String>) -> Self
+  pub fn gensym(prefix: &str) -> Self
+  pub fn parse(input: &str) -> Self
+  pub fn namespace(&self) -> Option<&str>
+  pub fn name(&self) -> &str
+  pub fn is_qualified(&self) -> bool
+  pub fn qualify(&self, namespace: impl Into<String>) -> Self
+  impl Clone for Symbol
+  impl Debug for Symbol
+  impl Display for Symbol
+  impl Eq for Symbol
+  impl Hash for Symbol
+  impl Ord for Symbol
+  impl PartialEq for Symbol
+  impl PartialOrd for Symbol
+  impl StructuralPartialEq for Symbol
+
+mod clorure
+
+mod clorure::interop
+
+clorure::interop::rust::Capability
+pub enum Capability { FileIo, Clock, Process, Network, }
+  impl Clone for Capability
+  impl Copy for Capability
+  impl Debug for Capability
+  impl Display for Capability
+  impl Eq for Capability
+  impl Hash for Capability
+  impl PartialEq for Capability
+  impl StructuralPartialEq for Capability
+
+mod clorure::interop::rust
+
+clorure::interop::rust::InteropRegistry
+pub struct InteropRegistry { /* private fields */ }
+  pub fn new() -> Self
+  pub fn register_adapter(&mut self, adapter: Arc<dyn HostAdapter>) -> Value
+  pub fn authorize( &self, handle: u64, context: &CallContext, ) -> Result<Arc<dyn HostAdapter>, ClorureError>
+  pub fn invoke( &self, handle: u64, method: &Symbol, args: &[Value], context: &CallContext, ) -> Result<Value, ClorureError>
+  pub fn adapter_capabilities(&self, handle: u64) -> Option<Vec<Capability>>
+  impl Default for InteropRegistry
+
+clorure::interop::rust::HostAdapter
+pub trait HostAdapter: Send + Sync { fn type_name(&self) -> &'static str; fn invoke_method( &self, method: &Symbol, args: &[Value], context: &CallContext, ) -> Result<Value, ClorureError>; fn capabilities(&self) -> Vec<Capability> { ... } }
+
+clorure::macro_support::CompileTimeEffect
+pub enum CompileTimeEffect { DefineNamespace, DefineMacro, ConstantGeneration, HostInterop, }
+  impl Clone for CompileTimeEffect
+  impl Debug for CompileTimeEffect
+  impl Eq for CompileTimeEffect
+  impl PartialEq for CompileTimeEffect
+  impl StructuralPartialEq for CompileTimeEffect
+
+clorure::macro_support::defmacro
+pub fn defmacro(state: &mut CompilerState, symbol: Symbol, func: FnValue)
+
+clorure::macro_support::gensym
+pub fn gensym(prefix: Option<&str>) -> Symbol
+
+mod clorure::macro_support
+
+clorure::macro_support::EvalPolicy
+pub struct EvalPolicy { pub allow_namespace_definitions: bool, pub allow_macro_definitions: bool, pub allow_constant_generation: bool, pub allow_host_interop: bool, }
+  impl Clone for EvalPolicy
+  impl Debug for EvalPolicy
+  impl Default for EvalPolicy
+  impl Eq for EvalPolicy
+  impl PartialEq for EvalPolicy
+  impl StructuralPartialEq for EvalPolicy
+
+clorure::macro_support::ExpansionBudget
+pub struct ExpansionBudget { pub max_depth: usize, pub max_expansions: usize, }
+  impl Clone for ExpansionBudget
+  impl Debug for ExpansionBudget
+  impl Default for ExpansionBudget
+  impl Eq for ExpansionBudget
+  impl PartialEq for ExpansionBudget
+  impl StructuralPartialEq for ExpansionBudget
+
+clorure::macro_support::MacroError
+pub struct MacroError { pub message: String, pub meta: ReaderMeta, }
+  impl Clone for MacroError
+  impl Debug for MacroError
+  impl Display for MacroError
+  impl Eq for MacroError
+  impl Error for MacroError
+  impl From<MacroError> for ClorureError
+  impl PartialEq for MacroError
+  impl StructuralPartialEq for MacroError
+
+clorure::macro_support::MacroExpander
+pub struct MacroExpander { pub budget: ExpansionBudget, pub policy: EvalPolicy, /* private fields */ }
+  pub fn new(budget: ExpansionBudget, policy: EvalPolicy) -> Self
+  pub fn macroexpand_1( &mut self, form: &Form, state: &CompilerState, env: &AnalysisEnv, ) -> Result<Option<Form>, MacroError>
+  pub fn macroexpand( &mut self, form: &Form, state: &CompilerState, env: &AnalysisEnv, ) -> Result<Form, MacroError>
+  pub fn ensure_effect_allowed( &self, effect: CompileTimeEffect, meta: ReaderMeta, ) -> Result<(), MacroError>
+  impl Default for MacroExpander
+
+clorure::reader::read_all
+pub fn read_all(input: &str) -> Result<Vec<Form>, ReaderError>
+
+clorure::reader::read_all_with_options
+pub fn read_all_with_options( input: &str, options: ReaderOptions, ) -> Result<Vec<Form>, ReaderError>
+
+mod clorure::reader
+
+clorure::reader::Reader
+pub struct Reader { /* private fields */ }
+  pub fn new(input: &str) -> Self
+  pub fn with_options(input: &str, options: ReaderOptions) -> Self
+  pub fn read_form(&mut self) -> Result<Option<Form>, ReaderError>
+
+clorure::reader::ReaderError
+pub struct ReaderError { pub message: String, pub meta: ReaderMeta, }
+  impl Clone for ReaderError
+  impl Debug for ReaderError
+  impl Display for ReaderError
+  impl Eq for ReaderError
+  impl Error for ReaderError
+  impl From<ReaderError> for ClorureError
+  impl PartialEq for ReaderError
+  impl StructuralPartialEq for ReaderError
+
+clorure::reader::ReaderOptions
+pub struct ReaderOptions { pub file: Option<String>, pub current_ns: String, pub tagged_literals: HashMap<String, Arc<dyn Fn(Form, ReaderMeta) -> Result<Form, ReaderError> + Send + Sync>>, pub max_depth: usize, }
+  impl Clone for ReaderOptions
+  impl Debug for ReaderOptions
+  impl Default for ReaderOptions
+
+clorure::repl::analyze_str
+pub fn analyze_str( session: &mut Session, source: &str, env: AnalysisEnv, ) -> Result<AnalysisOutcome, ClorureError>
+
+clorure::repl::eval_str
+pub fn eval_str( session: &mut Session, source: &str, env: AnalysisEnv, ) -> Result<EvalOutcome, ClorureError>
+
+mod clorure::repl
+
+mod clorure::runtime::builtin
+
+clorure::runtime::builtin::BuiltinRegistry
+pub struct BuiltinRegistry { /* private fields */ }
+  pub fn new() -> Self
+  pub fn register(&mut self, symbol: Symbol, function: BuiltinFn)
+  pub fn invoke( &self, symbol: &Symbol, args: &[Value], context: &CallContext, ) -> Result<Value, ClorureError>
+  pub fn exported_values(&self) -> Vec<(Symbol, Value)>
+  impl Default for BuiltinRegistry
+
+clorure::runtime::builtin::CallContext
+pub struct CallContext { pub current_ns: Symbol, pub file: Option<String>, pub capabilities: HashSet<Capability>, }
+  impl Clone for CallContext
+  impl Debug for CallContext
+  impl Default for CallContext
+  impl Eq for CallContext
+  impl PartialEq for CallContext
+  impl StructuralPartialEq for CallContext
+
+clorure::runtime::builtin::BuiltinFn
+pub type BuiltinFn = Arc<dyn Fn(&[Value], &CallContext) -> Result<Value, ClorureError> + Send + Sync>;
+
+mod clorure::runtime
+
+clorure::runtime::value::FnBody
+pub enum FnBody { Native(NativeFn), Closure(Arc<Closure>), }
+  impl Clone for FnBody
+
+clorure::runtime::value::Value
+pub enum Value { Nil, Bool(bool), Int(i64), String(String), Keyword(Keyword), Symbol(SymbolValue), List(PersistentList), Vector(PersistentVector), Map(PersistentMap), Set(PersistentSet), Form(Box<Form>), Fn(FnValue), Macro(FnValue), OpaqueHandle(u64), }
+  pub fn symbol(symbol: Symbol) -> Self
+  pub fn list(items: Vec<Value>) -> Self
+  pub fn vector(items: Vec<Value>) -> Self
+  pub fn map(entries: Vec<(Value, Value)>) -> Result<Self, ClorureError>
+  pub fn set(entries: Vec<Value>) -> Result<Self, ClorureError>
+  pub fn is_truthy(&self) -> bool
+  pub fn with_meta(self, meta: MetaMap) -> Self
+  pub fn meta(&self) -> Option<&MetaMap>
+  pub fn invoke(&self, args: &[Value]) -> Result<Value, ClorureError>
+  pub fn get(&self, key: &Value) -> Option<Value>
+  pub fn seq_items(&self) -> Option<Vec<Value>>
+  pub fn opened(&self) -> Cow<'_, Value>
+  pub fn macro_argument(form: &Form) -> Self
+  pub fn from_form(form: &Form) -> Result<Self, ClorureError>
+  pub fn into_form(self, meta: ReaderMeta) -> Result<Form, ClorureError>
+  impl Clone for Value
+  impl Debug for Value
+  impl Display for Value
+  impl Eq for Value
+  impl Hash for Value
+  impl PartialEq for Value
+
+mod clorure::runtime::value
+
+clorure::runtime::value::FnValue
+pub struct FnValue { pub name: Option<Symbol>, pub arity: usize, pub body: FnBody, pub meta: Option<MetaMap>, }
+  pub fn native( name: Option<Symbol>, arity: usize, func: impl Fn(&[Value]) -> Result<Value, ClorureError> + Send + Sync + 'static, ) -> Self
+  pub fn call(&self, args: &[Value]) -> Result<Value, ClorureError>
+  impl Clone for FnValue
+  impl Debug for FnValue
+  impl Eq for FnValue
+  impl PartialEq for FnValue
+
+clorure::runtime::value::PersistentList
+pub struct PersistentList { pub items: Arc<Vec<Value>>, pub meta: Option<MetaMap>, }
+  impl Clone for PersistentList
+  impl Debug for PersistentList
+  impl Default for PersistentList
+  impl Eq for PersistentList
+  impl PartialEq for PersistentList
+
+clorure::runtime::value::PersistentMap
+pub struct PersistentMap { pub meta: Option<MetaMap>, /* private fields */ }
+  pub fn new(entries: Vec<(Value, Value)>) -> Result<Self, ClorureError>
+  pub fn entries(&self) -> &[(Value, Value)]
+  pub fn get(&self, key: &Value) -> Option<&Value>
+  impl Clone for PersistentMap
+  impl Debug for PersistentMap
+  impl Default for PersistentMap
+  impl Eq for PersistentMap
+  impl PartialEq for PersistentMap
+
+clorure::runtime::value::PersistentSet
+pub struct PersistentSet { pub meta: Option<MetaMap>, /* private fields */ }
+  pub fn new(entries: Vec<Value>) -> Result<Self, ClorureError>
+  pub fn entries(&self) -> &[Value]
+  pub fn contains(&self, value: &Value) -> bool
+  impl Clone for PersistentSet
+  impl Debug for PersistentSet
+  impl Default for PersistentSet
+  impl Eq for PersistentSet
+  impl PartialEq for PersistentSet
+
+clorure::runtime::value::PersistentVector
+pub struct PersistentVector { pub items: Arc<Vec<Value>>, pub meta: Option<MetaMap>, }
+  impl Clone for PersistentVector
+  impl Debug for PersistentVector
+  impl Default for PersistentVector
+  impl Eq for PersistentVector
+  impl PartialEq for PersistentVector
+
+clorure::runtime::value::SymbolValue
+pub struct SymbolValue { pub symbol: Symbol, pub meta: Option<MetaMap>, }
+  impl Clone for SymbolValue
+  impl Debug for SymbolValue
+  impl Eq for SymbolValue
+  impl PartialEq for SymbolValue
+
+clorure::runtime::value::MetaMap
+pub type MetaMap = BTreeMap<Keyword, Value>;
+
+clorure::runtime::value::NativeFn
+pub type NativeFn = Arc<dyn Fn(&[Value]) -> Result<Value, ClorureError> + Send + Sync>;
+
+mod clorure::session
+
+clorure::session::AnalysisOutcome
+pub struct AnalysisOutcome { pub warnings: Vec<CompilerWarning>, pub asts: Vec<AstNode>, }
+  impl Clone for AnalysisOutcome
+  impl Debug for AnalysisOutcome
+  impl Eq for AnalysisOutcome
+  impl PartialEq for AnalysisOutcome
+  impl StructuralPartialEq for AnalysisOutcome
+
+clorure::session::EvalOutcome
+pub struct EvalOutcome { pub warnings: Vec<CompilerWarning>, pub produced_vars: Vec<Symbol>, pub return_value: Option<Value>, }
+  impl Clone for EvalOutcome
+  impl Debug for EvalOutcome
+  impl Eq for EvalOutcome
+  impl PartialEq for EvalOutcome
+  impl StructuralPartialEq for EvalOutcome
+
+clorure::session::FileSystemLoader
+pub struct FileSystemLoader { /* private fields */ }
+  pub fn with_roots(roots: Vec<PathBuf>) -> Self
+  impl Loader for FileSystemLoader
+
+clorure::session::Session
+pub struct Session { /* private fields */ }
+  pub fn try_new( loader: Arc<dyn Loader>, evaluator: Arc<dyn Evaluator>, ) -> Result<Self, ClorureError>
+  pub fn new(loader: Arc<dyn Loader>, evaluator: Arc<dyn Evaluator>) -> Self
+  pub fn compiler_state(&self) -> &CompilerState
+  pub fn global(&self, symbol: &Symbol) -> Option<Value>
+  pub fn source_cache(&self) -> &HashMap<String, String>
+  pub fn bytecode_cache(&self) -> &HashMap<String, BytecodeProgram>
+  pub fn bind_global(&mut self, symbol: Symbol, value: Value)
+  pub fn bind_host_adapter( &mut self, symbol: Symbol, adapter: Arc<dyn HostAdapter>, )
+  pub fn grant_capability(&mut self, capability: Capability)
+  pub fn revoke_capability(&mut self, capability: Capability)
+  pub fn emit_rust( &mut self, source: &str, env: AnalysisEnv, manifest: &AotManifest, ) -> Result<Vec<String>, ClorureError>
+  pub fn analyze_str( &mut self, source: &str, env: AnalysisEnv, ) -> Result<AnalysisOutcome, ClorureError>
+  pub fn eval_str( &mut self, source: &str, env: AnalysisEnv, ) -> Result<EvalOutcome, ClorureError>
+  pub fn load_file( &mut self, path: &Path, env: AnalysisEnv, ) -> Result<EvalOutcome, ClorureError>
+  pub fn load_ns( &mut self, ns: &Symbol, env: AnalysisEnv, ) -> Result<EvalOutcome, ClorureError>
+  impl Default for Session
+
+clorure::session::VmEvaluator
+pub struct VmEvaluator { /* private fields */ }
+  pub fn with_limits(limits: VmLimits) -> Self
+  impl Clone for VmEvaluator
+  impl Debug for VmEvaluator
+  impl Default for VmEvaluator
+  impl Evaluator for VmEvaluator
+
+clorure::session::Evaluator
+pub trait Evaluator: Send + Sync { fn eval( &self, globals: &SharedGlobals, program: &BytecodeProgram, ) -> Result<Value, ClorureError>; fn limits(&self) -> VmLimits { ... } }
+  impl Evaluator for VmEvaluator
+
+clorure::session::Loader
+pub trait Loader: Send + Sync { fn load_file(&self, path: &Path) -> Result<String, ClorureError>; fn load_ns(&self, ns: &Symbol) -> Result<String, ClorureError>; }
+  impl Loader for FileSystemLoader
+
+clorure::AnalysisEnv
+pub struct AnalysisEnv { pub file: Option<String>, pub ns: Symbol, pub locals: HashMap<String, LocalBinding>, pub context: AnalysisContext, pub loop_depth: usize, pub macroexpansion_depth: usize, }
+  pub fn with_context(&self, context: AnalysisContext) -> Self
+  pub fn with_ns(&self, ns: Symbol) -> Self
+  pub fn with_local(&self, symbol: Symbol) -> Self
+  pub fn enter_loop(&self) -> Self
+  pub fn enter_macroexpansion(&self) -> Self
+  impl Clone for AnalysisEnv
+  impl Debug for AnalysisEnv
+  impl Default for AnalysisEnv
+  impl Eq for AnalysisEnv
+  impl PartialEq for AnalysisEnv
+  impl StructuralPartialEq for AnalysisEnv
+
+clorure::AnalysisOutcome
+pub struct AnalysisOutcome { pub warnings: Vec<CompilerWarning>, pub asts: Vec<AstNode>, }
+  impl Clone for AnalysisOutcome
+  impl Debug for AnalysisOutcome
+  impl Eq for AnalysisOutcome
+  impl PartialEq for AnalysisOutcome
+  impl StructuralPartialEq for AnalysisOutcome
+
+clorure::AnalyzerError
+pub struct AnalyzerError { pub message: String, pub form: Box<Form>, pub macro_error: Option<Box<MacroError>>, }
+  impl Clone for AnalyzerError
+  impl Debug for AnalyzerError
+  impl Display for AnalyzerError
+  impl Eq for AnalyzerError
+  impl Error for AnalyzerError
+  impl From<AnalyzerError> for ClorureError
+  impl PartialEq for AnalyzerError
+  impl StructuralPartialEq for AnalyzerError
+
+clorure::CompilerWarning
+pub struct CompilerWarning { pub kind: String, pub message: String, pub span: ReaderMeta, }
+  pub fn new( kind: impl Into<String>, message: impl Into<String>, span: ReaderMeta, ) -> Self
+  impl Clone for CompilerWarning
+  impl Debug for CompilerWarning
+  impl Eq for CompilerWarning
+  impl PartialEq for CompilerWarning
+  impl StructuralPartialEq for CompilerWarning
+
+clorure::EvalOutcome
+pub struct EvalOutcome { pub warnings: Vec<CompilerWarning>, pub produced_vars: Vec<Symbol>, pub return_value: Option<Value>, }
+  impl Clone for EvalOutcome
+  impl Debug for EvalOutcome
+  impl Eq for EvalOutcome
+  impl PartialEq for EvalOutcome
+  impl StructuralPartialEq for EvalOutcome
+
+clorure::FileSystemLoader
+pub struct FileSystemLoader { /* private fields */ }
+  pub fn with_roots(roots: Vec<PathBuf>) -> Self
+  impl Loader for FileSystemLoader
+
+clorure::FnValue
+pub struct FnValue { pub name: Option<Symbol>, pub arity: usize, pub body: FnBody, pub meta: Option<MetaMap>, }
+  pub fn native( name: Option<Symbol>, arity: usize, func: impl Fn(&[Value]) -> Result<Value, ClorureError> + Send + Sync + 'static, ) -> Self
+  pub fn call(&self, args: &[Value]) -> Result<Value, ClorureError>
+  impl Clone for FnValue
+  impl Debug for FnValue
+  impl Eq for FnValue
+  impl PartialEq for FnValue
+
+clorure::Form
+pub struct Form { pub value: FormKind, pub meta: ReaderMeta, }
+  pub fn new(value: FormKind, meta: ReaderMeta) -> Self
+  pub fn symbol( namespace: Option<String>, name: impl Into<String>, meta: ReaderMeta, ) -> Self
+  pub fn keyword( namespace: Option<String>, name: impl Into<String>, meta: ReaderMeta, ) -> Self
+  pub fn data_eq(&self, other: &Self) -> bool
+  pub fn first_duplicate<'a>( forms: impl Iterator<Item = &'a Self>, ) -> Option<&'a Self>
+  impl Clone for Form
+  impl Debug for Form
+  impl Eq for Form
+  impl PartialEq for Form
+  impl StructuralPartialEq for Form
+
+clorure::Keyword
+pub struct Keyword { /* private fields */ }
+  pub fn new(namespace: Option<String>, name: impl Into<String>) -> Self
+  pub fn parse(input: &str) -> Self
+  pub fn namespace(&self) -> Option<&str>
+  pub fn name(&self) -> &str
+  impl Clone for Keyword
+  impl Debug for Keyword
+  impl Display for Keyword
+  impl Eq for Keyword
+  impl Hash for Keyword
+  impl Ord for Keyword
+  impl PartialEq for Keyword
+  impl PartialOrd for Keyword
+  impl StructuralPartialEq for Keyword
+
+clorure::LoadError
+pub struct LoadError { pub kind: LoadErrorKind, pub target: String, pub message: String, }
+  pub fn new( kind: LoadErrorKind, target: impl Into<String>, message: impl Into<String>, ) -> Self
+  impl Clone for LoadError
+  impl Debug for LoadError
+  impl Display for LoadError
+  impl Eq for LoadError
+  impl Error for LoadError
+  impl From<LoadError> for ClorureError
+  impl PartialEq for LoadError
+  impl StructuralPartialEq for LoadError
+
+clorure::MacroError
+pub struct MacroError { pub message: String, pub meta: ReaderMeta, }
+  impl Clone for MacroError
+  impl Debug for MacroError
+  impl Display for MacroError
+  impl Eq for MacroError
+  impl Error for MacroError
+  impl From<MacroError> for ClorureError
+  impl PartialEq for MacroError
+  impl StructuralPartialEq for MacroError
+
+clorure::Reader
+pub struct Reader { /* private fields */ }
+  pub fn new(input: &str) -> Self
+  pub fn with_options(input: &str, options: ReaderOptions) -> Self
+  pub fn read_form(&mut self) -> Result<Option<Form>, ReaderError>
+
+clorure::ReaderError
+pub struct ReaderError { pub message: String, pub meta: ReaderMeta, }
+  impl Clone for ReaderError
+  impl Debug for ReaderError
+  impl Display for ReaderError
+  impl Eq for ReaderError
+  impl Error for ReaderError
+  impl From<ReaderError> for ClorureError
+  impl PartialEq for ReaderError
+  impl StructuralPartialEq for ReaderError
+
+clorure::ReaderMeta
+pub struct ReaderMeta { pub line: usize, pub column: usize, pub end_line: usize, pub end_column: usize, pub file: Option<String>, }
+  pub fn new( line: usize, column: usize, end_line: usize, end_column: usize, file: Option<String>, ) -> Self
+  impl Clone for ReaderMeta
+  impl Debug for ReaderMeta
+  impl Display for ReaderMeta
+  impl Eq for ReaderMeta
+  impl PartialEq for ReaderMeta
+  impl StructuralPartialEq for ReaderMeta
+
+clorure::ReaderOptions
+pub struct ReaderOptions { pub file: Option<String>, pub current_ns: String, pub tagged_literals: HashMap<String, Arc<dyn Fn(Form, ReaderMeta) -> Result<Form, ReaderError> + Send + Sync>>, pub max_depth: usize, }
+  impl Clone for ReaderOptions
+  impl Debug for ReaderOptions
+  impl Default for ReaderOptions
+
+clorure::Session
+pub struct Session { /* private fields */ }
+  pub fn try_new( loader: Arc<dyn Loader>, evaluator: Arc<dyn Evaluator>, ) -> Result<Self, ClorureError>
+  pub fn new(loader: Arc<dyn Loader>, evaluator: Arc<dyn Evaluator>) -> Self
+  pub fn compiler_state(&self) -> &CompilerState
+  pub fn global(&self, symbol: &Symbol) -> Option<Value>
+  pub fn source_cache(&self) -> &HashMap<String, String>
+  pub fn bytecode_cache(&self) -> &HashMap<String, BytecodeProgram>
+  pub fn bind_global(&mut self, symbol: Symbol, value: Value)
+  pub fn bind_host_adapter( &mut self, symbol: Symbol, adapter: Arc<dyn HostAdapter>, )
+  pub fn grant_capability(&mut self, capability: Capability)
+  pub fn revoke_capability(&mut self, capability: Capability)
+  pub fn emit_rust( &mut self, source: &str, env: AnalysisEnv, manifest: &AotManifest, ) -> Result<Vec<String>, ClorureError>
+  pub fn analyze_str( &mut self, source: &str, env: AnalysisEnv, ) -> Result<AnalysisOutcome, ClorureError>
+  pub fn eval_str( &mut self, source: &str, env: AnalysisEnv, ) -> Result<EvalOutcome, ClorureError>
+  pub fn load_file( &mut self, path: &Path, env: AnalysisEnv, ) -> Result<EvalOutcome, ClorureError>
+  pub fn load_ns( &mut self, ns: &Symbol, env: AnalysisEnv, ) -> Result<EvalOutcome, ClorureError>
+  impl Default for Session
+
+clorure::Symbol
+pub struct Symbol { /* private fields */ }
+  pub fn new(namespace: Option<String>, name: impl Into<String>) -> Self
+  pub fn gensym(prefix: &str) -> Self
+  pub fn parse(input: &str) -> Self
+  pub fn namespace(&self) -> Option<&str>
+  pub fn name(&self) -> &str
+  pub fn is_qualified(&self) -> bool
+  pub fn qualify(&self, namespace: impl Into<String>) -> Self
+  impl Clone for Symbol
+  impl Debug for Symbol
+  impl Display for Symbol
+  impl Eq for Symbol
+  impl Hash for Symbol
+  impl Ord for Symbol
+  impl PartialEq for Symbol
+  impl PartialOrd for Symbol
+  impl StructuralPartialEq for Symbol
+
+clorure::Vm
+pub struct Vm { /* private fields */ }
+  pub fn with_globals(globals: HashMap<Symbol, Value>) -> Self
+  pub fn with_shared_globals(globals: SharedGlobals) -> Self
+  pub fn with_limits(self, limits: VmLimits) -> Self
+  pub fn snapshot_globals(&self) -> HashMap<Symbol, Value>
+  pub fn run(&mut self, program: &BytecodeProgram) -> Result<Value, VmError>
+  pub fn run_with_locals( &mut self, program: &BytecodeProgram, locals: HashMap<String, Value>, ) -> Result<Value, VmError>
+  impl Clone for Vm
+  impl Debug for Vm
+  impl Default for Vm
+
+clorure::VmError
+pub struct VmError { pub kind: VmErrorKind, pub message: String, pub thrown: Option<Box<Value>>, pub stacktrace: Vec<StackTraceFrame>, }
+  pub fn runtime(message: impl Into<String>) -> Self
+  pub fn thrown(value: Value) -> Self
+  pub fn caught_value(&self) -> Value
+  impl Clone for VmError
+  impl Debug for VmError
+  impl Display for VmError
+  impl Eq for VmError
+  impl Error for VmError
+  impl From<ClorureError> for VmError
+  impl From<VmError> for ClorureError
+  impl PartialEq for VmError
+  impl StructuralPartialEq for VmError
+
+clorure::VmEvaluator
+pub struct VmEvaluator { /* private fields */ }
+  pub fn with_limits(limits: VmLimits) -> Self
+  impl Clone for VmEvaluator
+  impl Debug for VmEvaluator
+  impl Default for VmEvaluator
+  impl Evaluator for VmEvaluator
+
+clorure::VmLimits
+pub struct VmLimits { pub max_call_depth: usize, pub fuel: Option<u64>, }
+  impl Clone for VmLimits
+  impl Copy for VmLimits
+  impl Debug for VmLimits
+  impl Default for VmLimits
+  impl Eq for VmLimits
+  impl PartialEq for VmLimits
+  impl StructuralPartialEq for VmLimits
+
+clorure::Evaluator
+pub trait Evaluator: Send + Sync { fn eval( &self, globals: &SharedGlobals, program: &BytecodeProgram, ) -> Result<Value, ClorureError>; fn limits(&self) -> VmLimits { ... } }
+  impl Evaluator for VmEvaluator
+
+clorure::HostAdapter
+pub trait HostAdapter: Send + Sync { fn type_name(&self) -> &'static str; fn invoke_method( &self, method: &Symbol, args: &[Value], context: &CallContext, ) -> Result<Value, ClorureError>; fn capabilities(&self) -> Vec<Capability> { ... } }
+
+clorure::Loader
+pub trait Loader: Send + Sync { fn load_file(&self, path: &Path) -> Result<String, ClorureError>; fn load_ns(&self, ns: &Symbol) -> Result<String, ClorureError>; }
+  impl Loader for FileSystemLoader
+
+clorure::NativeFn
+pub type NativeFn = Arc<dyn Fn(&[Value]) -> Result<Value, ClorureError> + Send + Sync>;

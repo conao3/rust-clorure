@@ -1,0 +1,70 @@
+{
+  "base": "2979077e447068d49b6f037de5ccb531aff2a159",
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "environment": "Codex Cloud x86_64 Linux, Rustup, empty target on run 1",
+  "command": "CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 cargo test --locked",
+  "runs": [
+    {
+      "wall_ns": 11359223943,
+      "passed": 95,
+      "doctests": 2,
+      "exit": 0
+    },
+    {
+      "wall_ns": 2330367541,
+      "passed": 95,
+      "doctests": 2,
+      "exit": 0
+    },
+    {
+      "wall_ns": 2340169698,
+      "passed": 95,
+      "doctests": 2,
+      "exit": 0
+    },
+    {
+      "wall_ns": 2329032199,
+      "passed": 95,
+      "doctests": 2,
+      "exit": 0
+    },
+    {
+      "wall_ns": 2135466960,
+      "passed": 95,
+      "doctests": 2,
+      "exit": 0
+    },
+    {
+      "wall_ns": 2100139025,
+      "passed": 95,
+      "doctests": 2,
+      "exit": 0
+    },
+    {
+      "wall_ns": 2263623076,
+      "passed": 95,
+      "doctests": 2,
+      "exit": 0
+    },
+    {
+      "wall_ns": 2506226396,
+      "passed": 95,
+      "doctests": 2,
+      "exit": 0
+    },
+    {
+      "wall_ns": 2193837949,
+      "passed": 95,
+      "doctests": 2,
+      "exit": 0
+    },
+    {
+      "wall_ns": 2248535708,
+      "passed": 95,
+      "doctests": 2,
+      "exit": 0
+    }
+  ],
+  "warm_median_ns": 2263623076,
+  "observed_flakes": 0
+}
