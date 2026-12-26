@@ -262,3 +262,29 @@ fn macro_error_display_includes_file_when_present() {
         .unwrap_err();
     assert_eq!(err.to_string(), "macro exploded at macro_test.cljs:1:1");
 }
+
+#[test]
+fn constant_policy_leaves_the_constant_table_unchanged() {
+    let analyze_literal = |allow_constant_generation| {
+        let mut state = CompilerState::default();
+        let policy = EvalPolicy {
+            allow_constant_generation,
+            ..EvalPolicy::default()
+        };
+        let mut expander = MacroExpander::new(ExpansionBudget::default(), policy);
+        let form = read_all("42").unwrap().remove(0);
+        let env = AnalysisEnv::default();
+        let ast =
+            clorure::analyzer::analyze_with_expander(form, &mut state, env, &mut expander).unwrap();
+        assert_eq!(ast.attrs.get("value"), Some(&Value::Int(42)));
+        (
+            state.constant_table,
+            ast.attrs.get("constant_index").cloned(),
+        )
+    };
+    assert_eq!(analyze_literal(false), (Vec::new(), None));
+    assert_eq!(
+        analyze_literal(true),
+        (vec![Value::Int(42)], Some(Value::Int(0)))
+    );
+}

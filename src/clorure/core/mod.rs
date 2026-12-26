@@ -463,20 +463,35 @@ fn default_meta() -> ReaderMeta {
     ReaderMeta::new(1, 1, 1, 1, None)
 }
 
+/// Binds each operand but the last to a temporary that later steps test, so that the value of the
+/// first falsey operand is the result. The bindings share one `let` to keep the nesting flat, and
+/// the last operand stays in tail position.
 fn expand_and(forms: &[Form]) -> Form {
-    match forms {
-        [] => Form::new(FormKind::Bool(true), default_meta()),
-        [single] => single.clone(),
-        [first, rest @ ..] => Form::new(
-            FormKind::List(vec![
-                Form::symbol(None, "if", first.meta.clone()),
-                first.clone(),
-                expand_and(rest),
-                Form::new(FormKind::Bool(false), first.meta.clone()),
-            ]),
-            first.meta.clone(),
+    let Some((last, init)) = forms.split_last() else {
+        return Form::new(FormKind::Bool(true), default_meta());
+    };
+    let Some(first) = init.first() else {
+        return last.clone();
+    };
+    let when_truthy = |previous: &Option<Form>, form: &Form| match previous {
+        Some(previous) => special_form(
+            "if",
+            [previous.clone(), form.clone(), previous.clone()],
+            &form.meta,
         ),
+        None => form.clone(),
+    };
+    let mut bindings = Vec::with_capacity(init.len() * 2);
+    let mut previous = None;
+    for form in init {
+        let temp = crate::clorure::macro_support::gensym(Some("and__"));
+        let temp = Form::new(FormKind::Symbol(temp), form.meta.clone());
+        bindings.push(temp.clone());
+        bindings.push(when_truthy(&previous, form));
+        previous = Some(temp);
     }
+    let bindings = Form::new(FormKind::Vector(bindings), first.meta.clone());
+    special_form("let", [bindings, when_truthy(&previous, last)], &first.meta)
 }
 
 fn expand_or(forms: &[Form]) -> Form {
@@ -610,6 +625,10 @@ fn first(value: &Value) -> Result<Value, ClorureError> {
     Ok(match value.opened().as_ref() {
         Value::List(list) => list.items.first().cloned(),
         Value::Vector(vector) => vector.items.first().cloned(),
+        Value::Map(map) => map
+            .entries()
+            .first()
+            .map(|(key, value)| Value::vector(vec![key.clone(), value.clone()])),
         other => seq_items("first", other)?.into_iter().next(),
     }
     .unwrap_or(Value::Nil))

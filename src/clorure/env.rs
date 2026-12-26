@@ -161,7 +161,13 @@ impl AnalysisEnv {
 
     pub fn with_local(&self, symbol: Symbol) -> Self {
         let mut env = self.clone();
-        let slot = env.locals.len();
+        // Shadowing replaces an entry, so the map length can repeat a slot that is still in use.
+        let slot = env
+            .locals
+            .values()
+            .map(|binding| binding.slot + 1)
+            .max()
+            .unwrap_or(0);
         env.locals
             .insert(symbol.name().to_string(), LocalBinding { symbol, slot });
         env

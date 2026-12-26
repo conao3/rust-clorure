@@ -84,9 +84,9 @@ fn analyze_at(
         | FormKind::Bool(_)
         | FormKind::Int(_)
         | FormKind::String(_)
-        | FormKind::Keyword(_) => analyze_constant(form, state, env),
+        | FormKind::Keyword(_) => analyze_constant(form, state, env, expander),
         FormKind::Vector(_) | FormKind::Map(_) if is_constant(&form) => {
-            analyze_constant(form, state, env)
+            analyze_constant(form, state, env, expander)
         }
         FormKind::Vector(items) => {
             analyze_collection(AstOp::Vector, form, items, state, env, expander, next_depth)
@@ -112,7 +112,7 @@ fn analyze_at(
             "unquote forms are only valid inside syntax-quote",
             form,
         )),
-        FormKind::TaggedLiteral { .. } => analyze_constant(form, state, env),
+        FormKind::TaggedLiteral { .. } => analyze_constant(form, state, env, expander),
     }
 }
 
@@ -120,14 +120,20 @@ fn analyze_constant(
     form: Form,
     state: &mut CompilerState,
     env: AnalysisEnv,
+    expander: &MacroExpander,
 ) -> Result<AstNode, AnalyzerError> {
     let value = Value::from_form(&form)
         .map_err(|error| AnalyzerError::new(error.to_string(), form.clone()))?;
-    let idx = state.add_constant(value.clone());
-    Ok(AstNode::new(AstOp::Constant, env, form)
-        .with_tag(Symbol::parse("const"))
-        .with_attr("constant_index", Value::Int(idx as i64))
-        .with_attr("value", value))
+    let may_generate = expander
+        .ensure_effect_allowed(CompileTimeEffect::ConstantGeneration, form.meta.clone())
+        .is_ok();
+    let mut node = AstNode::new(AstOp::Constant, env, form).with_tag(Symbol::parse("const"));
+    // The literal itself stays usable when the policy forbids growing the constant table.
+    if may_generate {
+        let idx = state.add_constant(value.clone());
+        node = node.with_attr("constant_index", Value::Int(idx as i64));
+    }
+    Ok(node.with_attr("value", value))
 }
 
 fn analyze_symbol(
@@ -374,7 +380,7 @@ fn analyze_list(
     depth: usize,
 ) -> Result<AstNode, AnalyzerError> {
     if items.is_empty() {
-        return analyze_constant(form, state, env);
+        return analyze_constant(form, state, env, expander);
     }
 
     let head = items[0].clone();
@@ -988,14 +994,15 @@ fn analyze_quote_special(
 fn analyze_var(
     form: Form,
     args: &[Form],
-    _state: &mut CompilerState,
+    state: &CompilerState,
     env: AnalysisEnv,
 ) -> Result<AstNode, AnalyzerError> {
     if args.len() != 1 {
         return Err(AnalyzerError::new("var requires a single symbol", form));
     }
     let symbol = expect_symbol(args[0].clone())?;
-    Ok(AstNode::new(AstOp::Var, env, form).with_attr("symbol", Value::symbol(symbol)))
+    let resolved = resolve_symbol(state, &env, &symbol);
+    Ok(AstNode::new(AstOp::Var, env, form).with_attr("symbol", Value::symbol(resolved)))
 }
 
 fn analyze_try(
@@ -1215,23 +1222,15 @@ fn validate_fn_methods(methods: &[ParsedFnMethod], form: &Form) -> Result<(), An
         ));
     }
     let mut fixed_arities = std::collections::BTreeSet::new();
-    let mut variadic_seen = false;
 
     for (idx, (params, rest, _)) in methods.iter().enumerate() {
         if rest.is_some() {
-            if variadic_seen {
-                return Err(AnalyzerError::new(
-                    "fn cannot define more than one variadic arity",
-                    form.clone(),
-                ));
-            }
             if idx + 1 != methods.len() {
                 return Err(AnalyzerError::new(
                     "variadic fn arity must be the last method",
                     form.clone(),
                 ));
             }
-            variadic_seen = true;
         } else if !fixed_arities.insert(params.len()) {
             return Err(AnalyzerError::new(
                 format!("duplicate fn arity '{}'", params.len()),
@@ -1511,18 +1510,15 @@ fn namespace_publics(state: &CompilerState, ns: &Symbol) -> Vec<Symbol> {
 
 fn resolve_symbol(state: &CompilerState, env: &AnalysisEnv, symbol: &Symbol) -> Symbol {
     if symbol.is_qualified() {
-        if let Some(analysis) = state.namespace_analysis(&env.ns) {
-            if let Some(alias_target) = symbol
+        let alias_target = state.namespace_analysis(&env.ns).and_then(|analysis| {
+            symbol
                 .namespace()
                 .and_then(|alias| analysis.requires.get(alias))
-            {
-                return Symbol::parse(&format!("{}/{}", alias_target, symbol.name()));
-            }
-            if let Some(rename_target) = analysis.renames.get(symbol.name()) {
-                return rename_target.clone();
-            }
-        }
-        symbol.clone()
+        });
+        alias_target.map_or_else(
+            || symbol.clone(),
+            |target| Symbol::parse(&format!("{target}/{}", symbol.name())),
+        )
     } else if let Some(analysis) = state.namespace_analysis(&env.ns) {
         let current_ns_symbol = symbol.qualify(env.ns.to_string());
         if state.resolve_var(&current_ns_symbol).is_some() {

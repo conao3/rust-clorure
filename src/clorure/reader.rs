@@ -61,7 +61,6 @@ impl Default for ReaderOptions {
 
 #[derive(Debug, Clone, Copy)]
 struct Cursor {
-    offset: usize,
     line: usize,
     column: usize,
 }
@@ -91,11 +90,7 @@ impl Reader {
         Self {
             chars: input.chars().collect(),
             index: 0,
-            cursor: Cursor {
-                offset: 0,
-                line: 1,
-                column: 1,
-            },
+            cursor: Cursor { line: 1, column: 1 },
             last_consumed: None,
             suppress_tagged_literals: false,
             depth: 0,
@@ -113,12 +108,8 @@ impl Reader {
             return Ok(None);
         }
 
-        match self.read_item(false)? {
-            ParsedItem::Form(form) => Ok(Some(form)),
-            ParsedItem::Splice(_) => {
-                Err(self.error_here("reader conditional splicing is only valid inside collections"))
-            }
-        }
+        let item = self.read_item(false)?;
+        self.expect_form(item).map(Some)
     }
 
     fn read_item(&mut self, in_collection: bool) -> ReaderResult<ParsedItem> {
@@ -701,7 +692,6 @@ impl Reader {
         let current = self.cursor;
         self.last_consumed = Some(current);
         self.index += 1;
-        self.cursor.offset += 1;
         if ch == '\n' {
             self.cursor.line += 1;
             self.cursor.column = 1;

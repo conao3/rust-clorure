@@ -569,6 +569,14 @@ pub struct Closure {
 }
 
 impl Closure {
+    pub(crate) fn globals(&self) -> &SharedGlobals {
+        &self.globals
+    }
+
+    pub(crate) fn captured(&self) -> impl Iterator<Item = &Value> {
+        self.captured.values()
+    }
+
     pub(crate) fn call(self: &Arc<Self>, args: &[Value]) -> Result<Value, ClorureError> {
         let frame = self.frame(args.to_vec())?;
         Ok(execute(frame, self.limits)?)

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use clorure::analyzer::analyze;
 use clorure::backend::verify::verify_bytecode;
 use clorure::backend::{bytecode, rust_backend};
@@ -6,6 +8,7 @@ use clorure::env::{AnalysisEnv, CompilerState};
 use clorure::forms::{Form, FormKind, Keyword, ReaderMeta, Symbol};
 use clorure::reader::read_all;
 use clorure::runtime::builtin::BuiltinRegistry;
+use clorure::runtime::value::Value;
 use clorure::session::Session;
 
 struct SplitMix64 {
@@ -246,6 +249,7 @@ fn random_strings_compile_to_verified_bytecode() {
     let mut rng = SplitMix64::new(0x517c_c1b7_2722_0a95);
     let base_state = bootstrap::empty_state();
 
+    let mut verified = 0;
     for _ in 0..1_200 {
         let input = gen_source_fragment(&mut rng);
         if let Ok(forms) = read_all(&input) {
@@ -253,11 +257,13 @@ fn random_strings_compile_to_verified_bytecode() {
             for form in forms {
                 if let Ok(ast) = analyze(form, &mut state, AnalysisEnv::default()) {
                     verify_bytecode(&bytecode::emit(&ast)).unwrap();
+                    verified += 1;
                     let _ = rust_backend::emit(&ast);
                 }
             }
         }
     }
+    assert!(verified > 0, "no generated source reached the verifier");
 }
 
 #[test]
@@ -265,14 +271,17 @@ fn random_structured_forms_compile_to_verified_bytecode() {
     let mut rng = SplitMix64::new(0x9e37_79b9_7f4a_7c15);
     let base_state = bootstrap::empty_state();
 
+    let mut verified = 0;
     for case_idx in 0..1_200 {
         let form = gen_form(&mut rng, 1 + (case_idx % 4));
         let mut state: CompilerState = base_state.clone();
         if let Ok(ast) = analyze(form, &mut state, AnalysisEnv::default()) {
             verify_bytecode(&bytecode::emit(&ast)).unwrap();
+            verified += 1;
             let _ = rust_backend::emit(&ast);
         }
     }
+    assert!(verified > 0, "no generated form reached the verifier");
 }
 
 #[test]
@@ -292,17 +301,17 @@ fn independent_sessions_produce_deterministic_publics_and_asts() {
         assert_eq!(a1.publics, a2.publics, "publics differed for {ns}");
     }
 
-    let exported_1: Vec<_> = BuiltinRegistry::new()
-        .exported_values()
-        .into_iter()
-        .map(|(sym, _)| sym)
-        .collect();
-    let exported_2: Vec<_> = BuiltinRegistry::new()
-        .exported_values()
-        .into_iter()
-        .map(|(sym, _)| sym)
-        .collect();
-    assert_eq!(exported_1, exported_2);
+    let names = ["a/one", "a/two", "b/one", "c/four", "c/three", "d/five"].map(Symbol::parse);
+    let exported = |order: &mut dyn Iterator<Item = &Symbol>| {
+        let mut registry = BuiltinRegistry::new();
+        for name in order {
+            registry.register(name.clone(), Arc::new(|_, _| Ok(Value::Nil)));
+        }
+        let values = registry.exported_values().into_iter();
+        values.map(|(symbol, _)| symbol).collect::<Vec<_>>()
+    };
+    assert_eq!(exported(&mut names.iter()), names);
+    assert_eq!(exported(&mut names.iter().rev()), names);
 
     let sample = "(ns det.check)
                   (defn tri [n]

@@ -63,7 +63,7 @@ impl Eq for PersistentVector {}
 /// Map with unique keys that keeps insertion order for iteration and ignores it for equality.
 #[derive(Debug, Clone, Default)]
 pub struct PersistentMap {
-    entries: Arc<Vec<(Value, Value)>>,
+    pub(super) entries: Arc<Vec<(Value, Value)>>,
     pub meta: Option<MetaMap>,
 }
 
@@ -125,7 +125,7 @@ impl Eq for PersistentMap {}
 /// Set with unique elements that keeps insertion order for iteration and ignores it for equality.
 #[derive(Debug, Clone, Default)]
 pub struct PersistentSet {
-    entries: Arc<Vec<Value>>,
+    pub(super) entries: Arc<Vec<Value>>,
     pub meta: Option<MetaMap>,
 }
 

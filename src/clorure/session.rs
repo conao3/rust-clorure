@@ -23,7 +23,8 @@ use crate::clorure::forms::{FormKind, Symbol};
 use crate::clorure::interop::rust::{Capability, HostAdapter, InteropRegistry};
 use crate::clorure::reader::{Reader, ReaderOptions};
 use crate::clorure::runtime::builtin::CallContext;
-use crate::clorure::runtime::value::{FnValue, Value};
+use crate::clorure::runtime::cycles::{ProtocolImpls, release_globals};
+use crate::clorure::runtime::value::{FnBody, FnValue, NativeFn, Value};
 
 /// Function through which scripts call host adapters.
 const HOST_INVOKE: &str = "clorure.host/invoke";
@@ -84,11 +85,7 @@ fn validate_namespace_path(ns: &Symbol) -> Result<(PathBuf, &'static [&'static s
     }
     let mut rel_path = PathBuf::new();
     for segment in base.split('.') {
-        if segment.is_empty()
-            || segment == "."
-            || segment == ".."
-            || segment.contains(['/', '\\', ':', '\0'])
-        {
+        if segment.is_empty() || segment.contains(['/', '\\', ':', '\0']) {
             return Err(LoadError::invalid_name(ns));
         }
         rel_path.push(segment);
@@ -193,9 +190,13 @@ pub struct Session {
     source_cache: HashMap<String, String>,
     bytecode_cache: HashMap<String, BytecodeProgram>,
     shared_globals: SharedGlobals,
-    protocol_impls: Arc<Mutex<HashMap<(Symbol, String), Value>>>,
+    protocol_impls: ProtocolImpls,
+    /// Dispatch functions that own a reference to `protocol_impls`.
+    protocol_dispatchers: Vec<NativeFn>,
     interop: Arc<Mutex<HostState>>,
     loading_namespaces: HashSet<Symbol>,
+    /// Namespaces whose latest load ran to completion.
+    loaded_namespaces: HashSet<Symbol>,
     loader: Arc<dyn Loader>,
     evaluator: Arc<dyn Evaluator>,
 }
@@ -229,9 +230,11 @@ impl Session {
             source_cache: HashMap::new(),
             bytecode_cache: HashMap::new(),
             shared_globals: Arc::new(Mutex::new(globals)),
-            protocol_impls: Arc::new(Mutex::new(HashMap::new())),
+            protocol_impls: ProtocolImpls::default(),
+            protocol_dispatchers: Vec::new(),
             interop: Arc::new(Mutex::new(HostState::default())),
             loading_namespaces: HashSet::new(),
+            loaded_namespaces: HashSet::new(),
             loader,
             evaluator: Arc::new(VmEvaluator::default()),
         };
@@ -358,6 +361,7 @@ impl Session {
         let _budget = BudgetScope::enter(self.evaluator.limits());
         let mut current_env = env;
         let mut reader = Reader::with_options(source, reader_options(&current_env));
+        let source_hash = hash_source(source);
         let mut produced_vars = Vec::new();
         let mut return_value = None;
         let base_warning_len = self.compiler_state.warnings.len();
@@ -379,51 +383,44 @@ impl Session {
                 reader.set_current_ns(current_env.ns.to_string());
             }
 
-            let pending_globals = {
+            // An evaluator may return the value of a top-level definition without storing it. Any
+            // other missing global belongs to a definition that did not run.
+            let defined = match (&ast.op, ast.attrs.get("name")) {
+                (AstOp::Def | AstOp::DefMacro, Some(Value::Symbol(name))) => Some(&name.symbol),
+                _ => None,
+            };
+            let written = |symbols: &[Symbol]| {
                 let globals = self
                     .shared_globals
                     .lock()
                     .expect("globals mutex should not be poisoned");
-                program
-                    .produced_vars
+                symbols
                     .iter()
-                    .chain(program.produced_macros.iter())
-                    .map(|symbol| {
-                        (
-                            symbol.clone(),
-                            globals
-                                .get(symbol)
-                                .cloned()
-                                .unwrap_or_else(|| evaluated.clone()),
-                        )
+                    .filter_map(|symbol| {
+                        let value = globals
+                            .get(symbol)
+                            .or_else(|| (defined == Some(symbol)).then_some(&evaluated))?;
+                        Some((symbol.clone(), value.clone()))
                     })
-                    .collect::<HashMap<_, _>>()
+                    .collect::<Vec<_>>()
             };
-
-            for symbol in &program.produced_vars {
-                let var_value = pending_globals
-                    .get(symbol)
-                    .cloned()
-                    .unwrap_or_else(|| evaluated.clone());
-                self.bind_global(symbol.clone(), var_value.clone());
+            let vars = written(&program.produced_vars);
+            let macros = written(&program.produced_macros);
+            for (symbol, value) in vars {
                 if symbol.namespace() == Some(CORE_NS) {
-                    self.bind_global(Symbol::parse(symbol.name()), var_value);
+                    self.bind_global(Symbol::parse(symbol.name()), value.clone());
                 }
+                self.bind_global(symbol, value);
             }
-            for symbol in &program.produced_macros {
-                let current = pending_globals
-                    .get(symbol)
-                    .cloned()
-                    .unwrap_or_else(|| evaluated.clone());
-                let macro_value = match current {
+            for (symbol, value) in macros {
+                let value = match value {
                     Value::Fn(function) => Value::Macro(function),
-                    Value::Macro(function) => Value::Macro(function),
                     other => other,
                 };
-                self.bind_global(symbol.clone(), macro_value);
+                self.bind_global(symbol, value);
             }
             self.bytecode_cache
-                .insert(cache_key(&current_env, source, &ast), program);
+                .insert(cache_key(&current_env, source_hash, &ast), program);
         }
 
         Ok(EvalOutcome {
@@ -465,6 +462,11 @@ impl Session {
             self.eval_str(&source, ns_env)
         })();
         self.loading_namespaces.remove(ns);
+        if result.is_ok() {
+            self.loaded_namespaces.insert(ns.clone());
+        } else {
+            self.loaded_namespaces.remove(ns);
+        }
         result
     }
 
@@ -504,7 +506,7 @@ impl Session {
             if self.loading_namespaces.contains(&required) {
                 return Err(LoadError::circular(&required).into());
             }
-            if !self.source_cache.contains_key(&required.to_string()) {
+            if !self.loaded_namespaces.contains(&required) {
                 self.load_ns(&required, AnalysisEnv::default())?;
             }
         }
@@ -525,6 +527,8 @@ impl Session {
             _ => return Ok(()),
         };
 
+        self.protocol_dispatchers
+            .retain(|dispatcher| Arc::strong_count(dispatcher) > 1);
         for value in methods {
             let Value::Symbol(symbol) = value else {
                 continue;
@@ -551,12 +555,11 @@ impl Session {
                     })?;
                 implementation.invoke(args)
             };
-            let dispatch = Value::Fn(FnValue::native(
-                Some(method_symbol.clone()),
-                usize::MAX,
-                dispatch,
-            ));
-            self.bind_global(method_symbol, dispatch);
+            let dispatch = FnValue::native(Some(method_symbol.clone()), usize::MAX, dispatch);
+            if let FnBody::Native(function) = &dispatch.body {
+                self.protocol_dispatchers.push(Arc::clone(function));
+            }
+            self.bind_global(method_symbol, Value::Fn(dispatch));
         }
 
         Ok(())
@@ -591,6 +594,21 @@ impl Session {
         }
 
         Ok(())
+    }
+}
+
+impl Drop for Session {
+    /// Closures stored in the globals keep the globals alive, so this breaks that cycle unless
+    /// something outside the session can still reach them.
+    fn drop(&mut self) {
+        // These hold copies of the globals, which would look like outside references.
+        self.compiler_state = CompilerState::default();
+        self.bytecode_cache.clear();
+        release_globals(
+            &self.shared_globals,
+            &self.protocol_impls,
+            &self.protocol_dispatchers,
+        );
     }
 }
 
@@ -629,10 +647,13 @@ fn reader_options(env: &AnalysisEnv) -> ReaderOptions {
     }
 }
 
-fn cache_key(env: &AnalysisEnv, source: &str, ast: &AstNode) -> String {
+fn hash_source(source: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     source.hash(&mut hasher);
-    let source_hash = hasher.finish();
+    hasher.finish()
+}
+
+fn cache_key(env: &AnalysisEnv, source_hash: u64, ast: &AstNode) -> String {
     let file = env.file.as_deref().unwrap_or("<eval>");
     format!(
         "{file}:{}:{source_hash:016x}:{}:{}",

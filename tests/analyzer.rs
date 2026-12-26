@@ -351,3 +351,29 @@ fn locals_shadow_special_forms_and_macros_and_qualified_clauses_are_not_special(
     assert_eq!(try_ast.children.len(), 2);
     assert_eq!(try_ast.children[0].children[0].op, AstOp::Invoke);
 }
+
+#[test]
+fn qualified_symbols_ignore_renames_of_the_same_name() {
+    let forms =
+        read_all("(ns c (:require [a :refer [x] :rename {x y}] [b :as bb])) y b/y bb/y").unwrap();
+    let mut state = CompilerState::default();
+    let env = AnalysisEnv::default().with_ns(Symbol::parse("c"));
+    analyze(forms[0].clone(), &mut state, AnalysisEnv::default()).unwrap();
+    for (form, expected) in forms[1..].iter().zip(["a/x", "b/y", "b/y"]) {
+        let ast = analyze(form.clone(), &mut state, env.clone()).unwrap();
+        assert_eq!(
+            ast.attrs.get("symbol"),
+            Some(&Value::symbol(Symbol::parse(expected)))
+        );
+    }
+}
+
+#[test]
+fn shadowed_locals_do_not_free_a_slot_in_use() {
+    let env = ["x", "x", "y"]
+        .into_iter()
+        .fold(AnalysisEnv::default(), |env, name| {
+            env.with_local(Symbol::parse(name))
+        });
+    assert_ne!(env.locals["x"].slot, env.locals["y"].slot);
+}
