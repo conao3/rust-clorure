@@ -64,4 +64,4 @@ CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 nix develop --command sh -c \
 
 ## License
 
-Licensed under the [Apache-2.0](LICENSE) license.
+Licensed under the [Apache-2.0](https://github.com/conao3/rust-clorure/blob/master/LICENSE) license.
